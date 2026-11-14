@@ -189,7 +189,7 @@ All calls go to `$CONDUCTOR_URL`, with a 5 s timeout for REST.
 | purpose | call |
 |---|---|
 | list sessions | `GET /api/instances`. Conductor rows have `project === ".conduct"` |
-| create a conductor | `POST /api/projects/.conduct/ensure` (no body), then `POST /api/instances` with `{"project":".conduct","role":"conductor","temp":true,"mode":"bypassPermissions"}` → 201 summary |
+| create a conductor | `POST /api/projects/.conduct/ensure` (no body), then `POST /api/instances` with `{"project":".conduct","role":"conductor","mode":"bypassPermissions"}` → 201 summary |
 | read events | `GET /api/instances/:id/events?limit=<EVENTS_PAGE>`, with `before=<seq>` (the page before it; `nextBefore` and `hasMore` in the reply) or `after=<seq>` (exclusive) for older or newer pages; a read makes at most `MAX_EVENT_PAGES` requests, or `MAX_MESSAGE_PAGES` for one that must reach a whole message (`src/eventPages.js`). Uses `kind`/`_seq`/`lastSeq`, `assistant_message.{msgId,message.content[].{type,text}}`, `text_delta.{msgId,blockIdx,text}`, `thinking_delta.{msgId,blockIdx,text,narration}`, `tool_use.{msgId,toolUseId,name}`, `turn_end.isError`, `user_question.{toolUseId,questions}` and `plan_request.{toolUseId,plan,planPath,autoApproved}`. Events with `parentToolUseId` (sub-agents) and events without `_seq` (`history_gap`) are ignored. Events below the in-memory ring come from disk and carry no `assistant_message` |
 | send a prompt | WS `/ws`: `{"t":"prompt","id":"<instance id>","text":"…","reqId":"code-live-<n>"}` → `{"t":"ack","reqId","ok","error"?}` |
 | turn ends | WS `/ws` broadcast `{"t":"turn_notification","id","project","isError","stopReason","cost"}` |

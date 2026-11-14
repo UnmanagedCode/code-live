@@ -86,7 +86,7 @@ test('create ensures .conduct, spawns a conductor and starts announcing it', asy
   const { host, app } = await setup(t);
   const r = await callTool(app, 'create_conductor_session');
   assert.deepEqual(host.requests.map((q) => `${q.method} ${q.url}`), ['POST /api/projects/.conduct/ensure', 'POST /api/instances']);
-  assert.deepEqual(host.requests[1].body, { project: '.conduct', role: 'conductor', temp: true, mode: 'bypassPermissions' });
+  assert.deepEqual(host.requests[1].body, { project: '.conduct', role: 'conductor', mode: 'bypassPermissions' });
   assert.equal(r.ok, true);
   assert.deepEqual(r, { ok: true, session: { sessionId: 'new-conductor-1', title: 'Untitled conductor', status: 'spawning', lastResponseAt: null } });
   assert.deepEqual(app.deps.state.get(), { watched: { 'new-conductor-1': { lastHandledTurnSeq: -1, lastHandledMsgId: null, lastHandledAskId: null } } });
