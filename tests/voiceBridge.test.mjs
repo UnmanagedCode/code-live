@@ -697,7 +697,7 @@ test('inbound audio is held to real time; the excess is dropped, counted and nev
   const mark = logs.length;
   sendAudioFrames(c, 5, 16000); // 80 000 B against a 64 000 B burst
   await waitFor(() => logs.slice(mark).some((l) => l.includes('is being dropped')), { what: 'the first drop' });
-  assert.equal(audioMsgs(s).length, 4);
+  await waitFor(() => audioMsgs(s).length === 4, { what: 'the four frames inside the burst' }); // they reach the fake over another socket
   clock.t += 500; // 16 000 B of refill
   c.ws.send(pcm(16000, 6));
   await waitFor(() => audioMsgs(s).length === 5, { what: 'the refilled frame' });
