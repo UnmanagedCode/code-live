@@ -36,6 +36,9 @@ function askKey(row) {
   return toolAsk(row) ? `${row.awaitingUser}:${row.lastResponseAt ?? ''}` : null;
 }
 
+const FAILED = { ok: false, full: false };
+const DONE = { ok: true, full: false };
+
 export function createAnnouncer({ api, link, state, publish }) {
   let chain = Promise.resolve();
   let rowsQueued = false;
@@ -143,23 +146,24 @@ export function createAnnouncer({ api, link, state, publish }) {
   // list the caller has just read; omitted, it is read here. `settledOnly`
   // (the instances hint) announces a turn only while the conductor is still
   // settled when the events have been read; otherwise the pass is ask-only.
-  // Resolves true when
-  // the pass completed (also when it pruned the conductor), false when a host
-  // read failed; a failed state write rejects.
+  // Resolves `{ ok, full }`: ok when the pass completed (also when it pruned the
+  // conductor), full when it was not ask-only (not given, nor downgraded because
+  // the conductor was busy by the time the events were read). A failed host read
+  // is not ok; a failed state write rejects.
   async function doReconcile(id, { askOnly: askOnlyGiven = false, settledOnly = false, rows } = {}) {
     let askOnly = askOnlyGiven;
     const st = cursorOf(id);
-    if (!st) return true;
+    if (!st) return DONE;
     let row;
     try {
       row = (rows ?? await api.listInstances()).find((i) => i.id === id);
     } catch (e) {
       console.error('code-live: reconcile failed:', e.message);
-      return false;
+      return FAILED;
     }
     // Only a live conductor is ever announced; a persisted id that is gone or
     // names a worker is pruned.
-    if (!isConductor(row)) { await unwatch(id); return true; }
+    if (!isConductor(row)) { await unwatch(id); return DONE; }
     let data;
     try {
       data = await api.getEvents(id);
@@ -168,14 +172,14 @@ export function createAnnouncer({ api, link, state, publish }) {
       // sets the ask on the row before the turn ends.
       if (!askOnly) {
         const fresh = (await api.listInstances()).find((i) => i.id === id);
-        if (!isConductor(fresh)) { await unwatch(id); return true; }
+        if (!isConductor(fresh)) { await unwatch(id); return DONE; }
         row = fresh;
         if (settledOnly && !isSettled(row)) askOnly = true;
       }
     } catch (e) {
-      if (e.code === 'SESSION_GONE') { await unwatch(id); return true; }
+      if (e.code === 'SESSION_GONE') { await unwatch(id); return DONE; }
       console.error('code-live: reconcile failed:', e.message);
-      return false;
+      return FAILED;
     }
     const events = Array.isArray(data?.events) ? data.events : [];
     // A ring that ends before the last handled turn was reset by the host
@@ -216,7 +220,7 @@ export function createAnnouncer({ api, link, state, publish }) {
     }
     // Settled unless the ask's own turn is still running.
     probed.set(id, { key: askKey(row), done: !kind || !askEv || !!askEnd });
-    return true;
+    return { ok: true, full: !askOnly };
   }
 
   // Runs `fn` for each id; one conductor's failure does not starve the rest,
@@ -265,7 +269,7 @@ export function createAnnouncer({ api, link, state, publish }) {
   }
 
   const announcer = {
-    // One conductor, or (without `id`) every announced one from a single list read.
+    // One conductor, or (without `id`) every announced one from a single starting list read (each full pass then reads the row again).
     reconcile: (id) => serialize(async () => {
       if (id !== undefined) { await doReconcile(id); return; }
       const ids = watchedIds();
@@ -286,7 +290,8 @@ export function createAnnouncer({ api, link, state, publish }) {
       return (rows ? announcer.reconcileRows() : announcer.reconcile(id)).catch(logFailure);
     },
 
-    // Runs on the host's bare instances hint, from one list read. A conductor
+    // Runs on the host's bare instances hint, from one starting list read (each
+    // full pass reads the row again after its events). A conductor
     // that has settled with a liveTurnEnds it has not reconciled gets a full
     // reconcile (its turn, and any pending ask); any other conductor with a
     // pending question or plan gets an ask-only one, skipped once its ask state
@@ -319,8 +324,10 @@ export function createAnnouncer({ api, link, state, publish }) {
             }
             if (!counted || row.liveTurnEnds !== settledTurns.get(id)) {
               // The counter of the list this pass started from: a turn that ended
-              // after it differs on the next hint. Only a completed pass records it.
-              if (await doReconcile(id, { rows, settledOnly: true }) && counted && cursorOf(id)) settledTurns.set(id, row.liveTurnEnds);
+              // after it differs on the next hint. Only a completed full pass
+              // records it; a pass downgraded to ask-only did not look at the turn.
+              const done = await doReconcile(id, { rows, settledOnly: true });
+              if (done.ok && done.full && counted && cursorOf(id)) settledTurns.set(id, row.liveTurnEnds);
               return;
             }
           }

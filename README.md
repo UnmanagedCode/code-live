@@ -136,6 +136,7 @@ The backend exits with an error if `CONDUCTOR_PLUGIN_DATA_DIR` (absolute) or `CO
 - Every open Code Live tab injects each announcement into its own Gemini session, so two live tabs speak it twice.
 - Only **live** conductor sessions (those in `GET /api/instances`) are listed or addressable.
 - **A conductor is announced only after code-live acts on it, and stops only when it ends.** Listing or reading never starts announcing it, and there is no tool to stop announcing a live one. After an upgrade from a single-target `state.json`, nothing is announced until a conductor is acted on again.
+- When a counted turn is followed by a stop-interrupted or nudge-chain turn before code-live reads the events, only the later turn's reply is announced; the earlier one is skipped.
 - A reconcile on reconnect or startup announces the newest turn even while the conductor waits on a worker.
 - Gemini connections recycle about every 10 minutes. The client resumes with the latest handle (valid for 2 hours after a disconnect).
 - Ephemeral tokens are a `v1beta` preview feature of the Gemini API.
