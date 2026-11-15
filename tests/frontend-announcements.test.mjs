@@ -326,7 +326,7 @@ test('a question announce with dropped options says options are missing, not mer
 });
 
 // Invariant: formatAnnouncement(a) is exactly the text installAnnouncements injects for the same payload, so the
-// backend's watch bridge speaks what the page speaks (plain, question, plan and cut shapes).
+// backend's voice endpoint speaks what the page speaks (plain, question, plan and cut shapes).
 test('formatAnnouncement equals the text the page injects', async () => {
   const fixtures = [
     { sessionId: 'c', title: 'Alpha <b>plan</b>', text: 'All <i>done</i>', turnSeq: 3, isError: false },

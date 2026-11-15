@@ -16,8 +16,8 @@ import { createAnnouncer } from './src/announcer.js';
 import { createConductorService } from './src/conductor.js';
 import { createSseHub } from './src/sse.js';
 import { callTool } from './src/tools.js';
-import { createWatchBridge } from './src/watchBridge.js';
-import { createWatchUpgrade } from './src/watchUpgrade.js';
+import { createVoiceBridge } from './src/voiceBridge.js';
+import { createVoiceUpgrade } from './src/voiceUpgrade.js';
 import { securityHeaders, sendJson, sendText, readJsonBody, loadStaticFiles, sendStatic } from './src/http.js';
 import { ROUTES } from './src/routes.js';
 
@@ -30,7 +30,7 @@ const STATUS_BY_CODE = {
   GEMINI_ERROR: 502, HOST_UNAVAILABLE: 502, HOST_HTTP_ERROR: 502, STORE_CORRUPT: 500,
 };
 
-// `opts` injects test seams: fetch, clock, link timings, the dist directory and the watch bridge/upgrade options.
+// `opts` injects test seams: fetch, clock, link timings, the dist directory and the voice endpoint bridge/upgrade options.
 export async function buildDeps(config, opts = {}) {
   const keyStore = createKeyStore({ dir: config.dataDir });
   const prefs = createPrefsStore({ dir: config.dataDir });
@@ -38,11 +38,11 @@ export async function buildDeps(config, opts = {}) {
   await state.load();
   const headers = securityHeaders(config.geminiWsUrl);
   const sse = createSseHub({ headers, ...(opts.sse ?? {}) });
-  // `watch` is created below, after the collaborators it needs; conductor updates reach it through here.
-  let watch;
+  // `voice` is created below, after the collaborators it needs; conductor updates reach it through here.
+  let voice;
   const publish = (event, data) => {
     sse.publish(event, data);
-    if (event === 'announce') watch.announce(data);
+    if (event === 'announce') voice.announce(data);
   };
   const api = createCcApi({ baseUrl: config.conductorUrl, ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) });
   const link = createCcLink({ url: config.hostWsUrl, ...(opts.link ?? {}) });
@@ -50,17 +50,17 @@ export async function buildDeps(config, opts = {}) {
   const announcer = createAnnouncer({ api, link, state, publish });
   const service = createConductorService({ api, link, announcer, hostMcp });
   const gemini = createGemini({ base: config.geminiBase, wsUrl: config.geminiWsUrl, keyStore, prefsStore: prefs, ...(opts.now ? { now: opts.now } : {}), ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) });
-  watch = createWatchBridge({
+  voice = createVoiceBridge({
     mintToken: (modelId, resumeHandle) => gemini.mintToken({ modelId, resumeHandle }),
     callTool: (name, args) => callTool(name, args, service),
-    ...(opts.watch ?? {}),
+    ...(opts.voice ?? {}),
   });
-  const watchUpgrade = createWatchUpgrade({ bridge: watch, ...(opts.watchUpgrade ?? {}) });
+  const voiceUpgrade = createVoiceUpgrade({ bridge: voice, ...(opts.voiceUpgrade ?? {}) });
   link.on('open', () => publish('host', { connected: true }));
   link.on('close', () => publish('host', { connected: false }));
   const distDir = opts.distDir ?? DIST_DIR;
   const { files: staticFiles, built: uiBuilt } = await loadStaticFiles(distDir);
-  return { config, headers, keyStore, prefs, state, sse, api, hostMcp, link, announcer, service, gemini, watch, watchUpgrade, distDir, staticFiles, uiBuilt };
+  return { config, headers, keyStore, prefs, state, sse, api, hostMcp, link, announcer, service, gemini, voice, voiceUpgrade, distDir, staticFiles, uiBuilt };
 }
 
 export function createServer(deps) {
@@ -98,7 +98,7 @@ export function createServer(deps) {
       sendJson(res, status ?? 500, status ? { error: e.message, code: e.code } : { error: 'internal error', code: 'INTERNAL_ERROR' }, headers);
     }
   });
-  server.on('upgrade', (req, socket, head) => deps.watchUpgrade.handle(req, socket, head));
+  server.on('upgrade', (req, socket, head) => deps.voiceUpgrade.handle(req, socket, head));
   return server;
 }
 
@@ -136,7 +136,7 @@ export async function start(env = process.env) {
   process.once('SIGTERM', () => {
     deps.link.stop();
     deps.sse.closeAll();
-    deps.watchUpgrade.closeAll();
+    deps.voiceUpgrade.closeAll();
     server.close(() => process.exit(0));
   });
   return { server, deps };

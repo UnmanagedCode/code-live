@@ -1,7 +1,7 @@
 // Pins: conductor.plugin.json only uses keys code-conductor's manifest
 // validator accepts (unknown keys invalidate the plugin), and its version
 // matches package.json; package.json builds the UI on install and declares `ws`
-// as its only runtime dependency (the watch bridge's server side); .gitignore keeps an installed checkout clean.
+// as its only runtime dependency (the voice endpoint's server side); .gitignore keeps an installed checkout clean.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -34,7 +34,7 @@ test('manifest version equals package.json version', () => {
   assert.equal(manifest.version, pkg.version);
 });
 
-// The backend runs on node plus `ws` for the watch bridge; the UI is
+// The backend runs on node plus `ws` for the voice endpoint; the UI is
 // devDependencies, built into frontend/dist by `npm install` (`prepare`), which
 // cc's Library entry runs on Install and Update.
 const UI_DEV_DEPS = ['vite', '@vitejs/plugin-react', '@tailwindcss/vite', 'tailwindcss', 'tw-animate-css', 'typescript',

@@ -34,15 +34,15 @@ export async function waitFor(fn, { timeoutMs = 2000, what = 'condition' } = {})
 // the first open; `root` reuses an existing root (restart tests);
 // `distDir` serves another UI build than frontend/dist; `fetchImpl` replaces the
 // backend's outbound fetch (under a test DOM, the global fetch is the DOM's);
-// `watch` / `watchUpgrade` override the watch bridge's and its transport's options.
-export async function startApp({ gemini, host, root: givenRoot, now, distDir, fetchImpl, link = {}, startLink = true, reconcileOnStart = true, watch, watchUpgrade } = {}) {
+// `voice` / `voiceUpgrade` override the voice endpoint's and its transport's options.
+export async function startApp({ gemini, host, root: givenRoot, now, distDir, fetchImpl, link = {}, startLink = true, reconcileOnStart = true, voice, voiceUpgrade } = {}) {
   const root = givenRoot ?? await tempDir();
   const config = loadConfig({
     CONDUCTOR_PLUGIN_DATA_DIR: dataDirIn(root),
     CONDUCTOR_URL: host ? host.url : 'http://127.0.0.1:9',
     CODE_LIVE_GEMINI_BASE: gemini ? gemini.base : 'http://127.0.0.1:9',
   });
-  const deps = await buildDeps(config, { now, distDir, fetchImpl, watch, watchUpgrade, link: { baseDelayMs: 5, maxDelayMs: 40, ackTimeoutMs: 300, ...link } });
+  const deps = await buildDeps(config, { now, distDir, fetchImpl, voice, voiceUpgrade, link: { baseDelayMs: 5, maxDelayMs: 40, ackTimeoutMs: 300, ...link } });
   const server = createServer(deps);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -60,7 +60,7 @@ export async function startApp({ gemini, host, root: givenRoot, now, distDir, fe
     async stop({ keepRoot = false } = {}) {
       deps.link.stop();
       deps.sse.closeAll();
-      deps.watchUpgrade.closeAll();
+      deps.voiceUpgrade.closeAll();
       server.closeAllConnections?.();
       await new Promise((r) => server.close(r));
       if (!keepRoot) await fs.rm(root, { recursive: true, force: true });

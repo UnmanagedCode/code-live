@@ -1,5 +1,5 @@
 // Pins: every parser of untrusted input (request bodies and targets, model and
-// conductor output, host bodies, upstream errors, the watch bridge's request and
+// conductor output, host bodies, upstream errors, the voice endpoint's request and
 // audio frames, and the announcement text builder and Live message handling) stays linear on its worst input shape. Each case is
 // timed at doubling sizes (best of 3, each from a collected heap): the largest
 // size must finish within LIMIT_MS, and once the time is measurable, a fourfold
@@ -20,7 +20,7 @@ import { createConductorService } from '../src/conductor.js';
 import { textParts, truncateBody, truncate, renderQuestions, renderPlan, assistantText, summarize, MAX_TEXT } from '../src/hostEvents.js';
 import { assembleMessages, bondedSelection, messageBody, parseMessageKey } from '../src/eventMessages.js';
 import { createGemini } from '../src/gemini.js';
-import { parseWatchRequest, audioFrameToBase64, MAX_AUDIO_FRAME_BYTES } from '../src/watchProtocol.js';
+import { parseVoiceRequest, audioFrameToBase64, MAX_AUDIO_FRAME_BYTES } from '../src/voiceProtocol.js';
 import { installAnnouncements, formatAnnouncement } from '../frontend/src/lib/announcements.js';
 import { createTranscriptStore } from '../frontend/src/lib/transcriptStore.js';
 import { createLiveSession } from '../frontend/src/lib/liveSession.js';
@@ -285,21 +285,23 @@ test("truncateBody's prose head gives the old regex output on generated replies"
   assert.ok(kept > 1000, `the generator keeps some prose (${kept})`);
 });
 
-test('watch bridge: request target, resume header and audio frames', async () => {
+test('voice endpoint: request target, resume header, client label and audio frames', async () => {
   const shapes = {
-    'many query pairs': (n) => `/api/watch?${'k=v&'.repeat(n / 4)}model=x`,
-    'repeated model': (n) => `/api/watch?${'model=a&'.repeat(n / 8)}`,
-    'long model value': (n) => `/api/watch?model=${'a'.repeat(n)}`,
-    'percent escapes': (n) => `/api/watch?model=${'%2e'.repeat(n / 3)}`,
+    'many query pairs': (n) => `/api/voice?${'k=v&'.repeat(n / 4)}model=x`,
+    'repeated model': (n) => `/api/voice?${'model=a&'.repeat(n / 8)}`,
+    'long model value': (n) => `/api/voice?model=${'a'.repeat(n)}`,
+    'long client value': (n) => `/api/voice?client=${'a'.repeat(n)}`,
+    'repeated client': (n) => `/api/voice?${'client=a&'.repeat(n / 9)}`,
+    'percent escapes': (n) => `/api/voice?model=${'%2e'.repeat(n / 3)}`,
   };
   for (const [name, make] of Object.entries(shapes)) {
-    await assertLinear(`parseWatchRequest ${name}`, make, (url) => parseWatchRequest({ url, headers: {} }));
+    await assertLinear(`parseVoiceRequest ${name}`, make, (url) => parseVoiceRequest({ url, headers: {} }));
   }
-  await assertLinear('parseWatchRequest long resume header', (n) => 'a'.repeat(n), (h) => parseWatchRequest({ url: '/api/watch', headers: { 'x-code-live-resume': h } }));
+  await assertLinear('parseVoiceRequest long resume header', (n) => 'a'.repeat(n), (h) => parseVoiceRequest({ url: '/api/voice', headers: { 'x-code-live-resume': h } }));
   await assertLinear('audioFrameToBase64', (n) => Buffer.alloc(n, 7), (buf) => audioFrameToBase64(buf), [2_000, 4_000, 8_000, MAX_AUDIO_FRAME_BYTES]);
 });
 
-test('watch bridge: formatAnnouncement runs on the backend thread and stays linear', async () => {
+test('voice endpoint: formatAnnouncement runs on the backend thread and stays linear', async () => {
   const shapes = {
     'separator run': (n) => ' '.repeat(n),
     'space run before a non-marker': (n) => ' '.repeat(n) + 'x',

@@ -11,7 +11,7 @@ It is a code-conductor plugin: the host starts its backend and shows its page un
 - **Hear replies as they finish.** When a conductor code-live has acted on ends a turn, its last text reply is announced with the conductor's title and session id: shown in the transcript and, while connected, spoken by Gemini (long or code-heavy replies are summarized).
 - **Answer and approve by voice.** When the conductor stops on a question or a plan, Gemini reads the questions with their numbered options, or the plan, and you answer, approve or reject by speaking. Approval needs a spoken yes. Only your voice counts: Gemini creates, prompts, answers or decides for a conductor only when you ask aloud, never from what a conductor writes.
 - **Keep talking while you look elsewhere in code-conductor.** The call keeps running when you leave the Code Live view, and returning shows the same page.
-- **Talk from a watch.** A WebSocket bridge lets a Wear OS watch run the same voice session; see [the wire protocol](docs/protocol.md#watch-bridge-apiwatch).
+- **Talk from a voice client.** A WebSocket endpoint lets a thin audio client (a Wear OS watch first) run the same voice session, with live captions; see [the wire protocol](docs/protocol.md#voice-endpoint-apivoice).
 
 Details: [docs/features.md](docs/features.md).
 
@@ -91,7 +91,7 @@ npm run dev      # Vite dev server with api/ proxied to PLUGIN_BACKEND (default 
 node tests/run.mjs tests/tools.test.mjs            # one node test file
 npx vitest run --config frontend/vitest.config.ts frontend/src/App.integration.test.tsx   # one web test file
 RUN_REAL_GEMINI=1 GEMINI_API_KEY=… node tests/run.mjs tests/real-gemini.test.mjs
-RUN_REAL_GEMINI=1 GEMINI_API_KEY=… [REAL_GEMINI_RUNS=10] node tests/run.mjs tests/real-gemini-watch.test.mjs   # the watch bridge against real Gemini
+RUN_REAL_GEMINI=1 GEMINI_API_KEY=… [REAL_GEMINI_RUNS=10] node tests/run.mjs tests/real-gemini-voice.test.mjs   # the voice endpoint against real Gemini
 ```
 
 In a git worktree there is no `node_modules`: run `npm install` there (or symlink a checkout's whose versions match), then `npm run prepare`, because `tests/dist.test.mjs` checks the real build.
@@ -116,12 +116,13 @@ The backend exits with an error if `CONDUCTOR_PLUGIN_DATA_DIR` (absolute) or `CO
 ## Known limitations
 
 - **The backend needs `npm install` to start.** Without `node_modules` it exits on the missing `ws`.
-- **The watch bridge's only gates are the funnel's Basic Auth (the code-hub share login) and the refusal of any `Origin` header.** The bridge itself has no secret, so anything that reaches code-live's port or passes Basic Auth can open a watch session, as it can already use the rest of the API.
-- **Anyone who passes the gate can use up the watch bridge's connection cap** (`MAX_CONNECTS` upgrades per minute) and lock the real watch out for up to 60 s (it is told `retryAfterMs`). That is no worse than the accepted supersede (`4409`), which already lets such a client replace the watch's session.
-- A live page and a live watch both speak every announcement, and the watch conversation is not shown in the page transcript.
-- One watch session at a time; a new connection supersedes the old one.
-- Watch resume state is in memory: a backend restart ends a watch session (close `1001`).
-- Conductor updates beyond the newest 10 made while the watch is disconnected are dropped, with a spoken note.
+- **The voice endpoint's only gates are the funnel's Basic Auth (the code-hub share login) and the refusal of any `Origin` header.** The endpoint itself has no secret, so anything that reaches code-live's port or passes Basic Auth can open a voice session, as it can already use the rest of the API.
+- **Anyone who passes the gate can use up the voice endpoint's connection cap** (`MAX_CONNECTS` upgrades per minute) and lock the real client out for up to 60 s (it is told `retryAfterMs`). That is no worse than the accepted supersede (`4409`), which already lets such a client replace the voice client's session.
+- A live page and a live voice client both speak every announcement, and the client's conversation is not shown in the page transcript.
+- One voice session at a time, whatever the client; a new connection supersedes the old one.
+- Voice resume state is in memory: a backend restart ends a voice session (close `1001`).
+- Conductor updates beyond the newest 10 made while the voice client is disconnected are dropped, with a spoken note.
+- A voice client cannot send typed text: text frames close `1003`.
 - **Voice and instructions are read at every token mint, including the automatic resume (about every 10 minutes).** The page locks the controls during a call, but a change made from another tab or through the API during a call applies at that call's next resume.
 - **The built-in rules' precedence over custom instructions is prompt guidance, not enforced.** The header tells the model they take precedence and never count as your spoken consent.
 - The microphone needs a secure context: `http://localhost`, `http://127.0.0.1` or `https`.
