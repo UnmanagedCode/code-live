@@ -29,7 +29,10 @@ const defaultNow = () => performance.now();
 const defaultLog = (line) => console.log(`code-live: ${line}`);
 
 export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers = defaultTimers, randomBytes = nodeRandomBytes, log = defaultLog, resumeGraceMs = RESUME_GRACE_MS, maxQueued = MAX_QUEUED_ANNOUNCEMENTS, maxUpstreamBuffered = MAX_UPSTREAM_BUFFERED_BYTES, now = defaultNow }) {
-  const connects = []; // times of recent connection attempts
+  const connects = []; // times of recent connection attempts (finite readings only)
+  let lastFinite = 0;
+  // The clock, except that a non-finite reading is replaced by the last finite one, so the attempt list is never poisoned.
+  const finiteNow = () => { const t = now(); if (Number.isFinite(t)) lastFinite = t; return lastFinite; };
   let sess = null; // { token, model, handle, queue, dropped, grace, att, live, lastMintCode }
 
   const newToken = () => randomBytes(32).toString('base64url');
@@ -46,7 +49,7 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
 
   // 0 when the attempt is allowed (and counted); else the ms until the oldest counted attempt leaves the window.
   function connectDelay() {
-    const t = now();
+    const t = finiteNow();
     while (connects.length > 0 && t - connects[0] >= CONNECT_WINDOW_MS) connects.shift();
     if (connects.length >= MAX_CONNECTS) return Math.ceil(connects[0] + CONNECT_WINDOW_MS - t);
     connects.push(t);
@@ -230,8 +233,8 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
         if (b64 === null) { end(s, isBinary ? CLOSE.INVALID_PAYLOAD : CLOSE.UNSUPPORTED_DATA, isBinary ? 'bad audio frame' : 'text frame'); return; }
         if (!att.ready || !s.live) return;
         const t = now();
-        // A backwards or non-finite clock reading adds nothing, so a bad clock cannot lift the bound.
-        const elapsed = Number.isFinite(t) ? Math.max(0, t - att.refilled) : 0;
+        // A backwards or non-finite clock reading (or baseline) adds nothing, so a bad clock cannot lift the bound.
+        const elapsed = Number.isFinite(t) && Number.isFinite(att.refilled) ? Math.max(0, t - att.refilled) : 0;
         att.tokens = Math.min(AUDIO_BURST_BYTES, att.tokens + (elapsed * AUDIO_BYTES_PER_SEC) / 1000);
         if (Number.isFinite(t)) att.refilled = t;
         if (data.length > att.tokens) { // audio is droppable

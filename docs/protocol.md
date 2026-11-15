@@ -320,7 +320,7 @@ A WebSocket for a thin audio client (the Wear OS watch). The backend holds the G
 | `{"type":"tool","phase":"start","id","name"}` | a [tool](#tools) is running |
 | `{"type":"tool","phase":"end","id","name","ok":<bool>[,"code"]}` | it finished; `code` is the [tool error code](#tool-results) when `ok` is false. No args or results are sent |
 | `{"type":"tool","phase":"cancelled","ids":[…]}` | Gemini cancelled those calls |
-| `{"type":"error","code","message"}` | always followed by a close. `code`: `NO_API_KEY`, `GEMINI_ERROR`, `UNKNOWN_MODEL` (from the token mint), `SESSION_LOST`, `INTERNAL_ERROR`. `message` is the Live client's detail, key-scrubbed |
+| `{"type":"error","code","message"[,"retryAfterMs"]}` | always followed by a close. `code`: `NO_API_KEY`, `GEMINI_ERROR`, `UNKNOWN_MODEL` (from the token mint), `SESSION_LOST`, `INTERNAL_ERROR`, `RATE_LIMITED`. `RATE_LIMITED` is the one code the Live session does not produce: its `message` is fixed text, and only it carries `retryAfterMs` (integer ms; see the connection-rate cap). For every other code `message` is the Live client's detail, key-scrubbed |
 
 A watch ignores unknown `type` values.
 
@@ -336,7 +336,7 @@ A watch ignores unknown `type` values.
 | 1011 | internal error | no | reconnect fresh |
 | 4400 | `BAD_REQUEST`: unknown `model` (after an `error` frame) | no | fix the request |
 | 4409 | `SUPERSEDED`: another connection took over (a fresh connect, or a resume that reused the token) | no | stop; do not fight the newer one. On a connection the client has already abandoned, treat it as stale, not fatal |
-| 4429 | `RATE_LIMITED`: more than `MAX_CONNECTS` (10) connections upgraded within `CONNECT_WINDOW_MS` (60 s), after an `error` frame `RATE_LIMITED` | no (nothing was started) | wait `retryAfterMs`, then resume with the **same** token. The session and its token are untouched and the 120 s grace keeps running from the last detach; this is neither a stale token nor a new conversation |
+| 4429 | `RATE_LIMITED`: more than `MAX_CONNECTS` (10) connections upgraded within `CONNECT_WINDOW_MS` (60 s), after an `error` frame `RATE_LIMITED` | no (nothing was started) | wait `retryAfterMs`, then resume with the same token; see the connection-rate cap |
 | 4500 | `SESSION_FAILED` (after an `error` frame) | no | show `message`; reconnect fresh on the user's tap |
 | 4508 | `SLOW_CONSUMER`: more than `maxBufferedBytes` (2 MiB) unsent | yes | resume; the close frame is best-effort, so the watch may see only a dropped socket |
 | 4509 | `UPSTREAM_STALLED`: the Gemini connection holds more than `MAX_UPSTREAM_BUFFERED_BYTES` (1 MiB) of unsent audio | yes | resume |

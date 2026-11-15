@@ -567,7 +567,7 @@ test('inbound audio is held to real time; the excess is dropped, counted and nev
   assert.deepEqual(audioMsgs(s).map((m) => m.realtimeInput.audio.data), [1, 2, 3, 4, 6].map((i) => pcm(16000, i).toString('base64')), 'the fifth frame was dropped');
   for (let i = 0; i < 20; i++) { clock.t += 100; c.ws.send(pcm(3200, 7)); } // the watch's own pace
   await waitFor(() => audioMsgs(s).length === 25, { what: 'every frame at the real-time pace' });
-  // The allowance after that pace is 100 ms of audio: a 500 ms frame is over it (the refill baseline moved with every frame).
+  // After real-time pacing the allowance is what the last 100 ms refilled, so a 500 ms frame is over it.
   clock.t += 100;
   c.ws.send(pcm(16000, 8));
   c.ws.close(1000);
@@ -843,6 +843,68 @@ test('audio frames dropped before a detach are counted by the detach path', asyn
   c.ws.terminate(); // no close frame: the socket is lost, not hung up
   await waitFor(() => logs.slice(mark).some((l) => l.includes('dropped 1 audio frame(s)')), { what: 'the count' });
   assert.ok(logs.slice(mark).some((l) => l.includes('socket lost')), 'it was a detach');
+});
+
+test('a NaN or infinite clock reading never lifts the audio bound', async (t) => {
+  // Clock reads: the connect check, attach (NaN), then one per frame after ready.
+  const script = [1000, NaN, 1000, 1000, 1000, 1000, 1000, Infinity, 1500];
+  let last = 0;
+  const now = () => { last = script.length > 0 ? script.shift() : last; return last; };
+  const { gemini, connect } = await setup(t, { watch: { now } });
+  const c = connect();
+  await c.ready();
+  const s = await gemini.session(0);
+  for (let i = 1; i <= 7; i++) c.ws.send(pcm(16000, i)); // 5 is over the burst, 6 reads Infinity with no allowance
+  await waitFor(() => audioMsgs(s).length === 5, { what: 'the refilled frame' });
+  assert.deepEqual(audioMsgs(s).map((m) => m.realtimeInput.audio.data), [1, 2, 3, 4, 7].map((i) => pcm(16000, i).toString('base64')));
+});
+
+test('a clock that always reads NaN still caps connections, with a finite retryAfterMs', async (t) => {
+  const { connect } = await setup(t, { watch: { now: () => NaN } });
+  for (let i = 0; i < 10; i++) await connect().ready();
+  const refused = connect();
+  const err = await refused.nextJson('error');
+  assert.deepEqual([err.code, err.retryAfterMs], ['RATE_LIMITED', 60000]);
+  assert.equal(await refused.closed, 4429);
+});
+
+test('retryAfterMs is measured from the oldest attempt and rounds up', async (t) => {
+  const { connect, clock } = await setup(t);
+  for (let i = 0; i < 10; i++) { await connect().ready(); clock.t += 100; } // attempts at 1000 … 1900
+  clock.t = 2000;
+  const spread = connect();
+  assert.equal((await spread.nextJson('error')).retryAfterMs, 59000, 'not 59900, which would be measured from the newest');
+  assert.equal(await spread.closed, 4429);
+});
+
+test('a fractional remainder of the window reports 1 ms and is still refused', async (t) => {
+  const { connect, clock } = await setup(t);
+  for (let i = 0; i < 10; i++) await connect().ready();
+  clock.t = 1000 + 59999.5;
+  const refused = connect();
+  assert.equal((await refused.nextJson('error')).retryAfterMs, 1);
+  assert.equal(await refused.closed, 4429);
+});
+
+test('a refused resume leaves the detached session, its token and its grace timer alone', async (t) => {
+  const timers = fakeTimers();
+  const { gemini, connect, clock } = await setup(t, { watch: { timers } });
+  let last;
+  let r;
+  for (let i = 0; i < 10; i++) { last = connect(); r = await last.ready(); }
+  const s9 = await gemini.session(9);
+  resumptionUpdate(s9, 'h1');
+  await barrier(s9, last);
+  last.ws.terminate();
+  await s9.closed;
+  assert.deepEqual([timers.pending(), timers.delays], [1, [120000]]);
+  const refused = connect(resumeWith(r.resumeToken));
+  assert.equal((await refused.nextJson('error')).code, 'RATE_LIMITED');
+  assert.equal(await refused.closed, 4429);
+  assert.deepEqual([timers.pending(), timers.delays], [1, [120000]], 'the grace timer is the one armed at the detach');
+  clock.t += 60000;
+  const ok = connect(resumeWith(r.resumeToken));
+  assert.equal((await ok.ready()).resumed, true, 'the same token still resumes');
 });
 
 test('nothing sent to the watch or logged carries the key, the resume token or Authorization', () => {
