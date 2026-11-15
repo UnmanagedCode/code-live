@@ -1032,3 +1032,126 @@ test('a turn end that does not bump liveTurnEnds is not announced by the hint', 
   assert.deepEqual(announces(sse), []);
   assert.equal(eventReads(host), reads);
 });
+
+// ---- review round 1: stale rows, failed passes, a missing counter, status clauses ----
+
+const rowOf = (host, id = 'cond-a') => host.state.instances.find((i) => i.id === id);
+
+// Makes the first instance-list read return a list captured before `act` ran on the host, as a read
+// that raced the host does; later reads are real.
+function staleFirstList(t, app, act) {
+  const real = app.deps.api.listInstances.bind(app.deps.api);
+  let calls = 0;
+  t.mock.method(app.deps.api, 'listInstances', async () => {
+    if (calls++ > 0) return real();
+    const captured = structuredClone(await real());
+    act();
+    return captured;
+  });
+}
+
+// Invariant: a pass whose instance list predates the ask its events show announces the turn once, with the ask.
+test('a stale row does not announce a turn without its ask and then again with it', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  staleFirstList(t, app, () => host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'Two quick things.', frames: false }));
+  await app.deps.announcer.watch('cond-a', { seq: -1 });
+  await app.deps.announcer.reconcileRows();
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => [a.text.split('\n')[0], a.ask?.kind ?? null]), [['Two quick things.', 'question']]);
+});
+
+// Invariant: the same holds for a single-conductor reconcile whose row was read before the ask.
+test('a single-conductor reconcile on a stale row announces the turn once, with the ask', async (t) => {
+  const { host, app, sse } = await setup(t);
+  staleFirstList(t, app, () => host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'Two quick things.', frames: false }));
+  await app.deps.announcer.reconcile('cond-a');
+  await app.deps.announcer.reconcile('cond-a');
+  await settle(app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.ask?.kind ?? null), ['question']);
+});
+
+// Invariant: a pass whose events read failed leaves the counter unrecorded, so the next hint announces the turn.
+test('a turn is announced by a later hint after an events read failed', async (t) => {
+  const { host, app, sse } = await setup(t);
+  t.mock.method(console, 'error', () => {});
+  streamTurn(host, 'r1', 'lost once');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10 });
+  const failing = t.mock.method(app.deps.api, 'getEvents', async () => { throw Object.assign(new Error('HOST_UNAVAILABLE'), { code: 'HOST_UNAVAILABLE' }); });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse), []);
+  failing.mock.restore();
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['lost once']);
+});
+
+// Invariant: a pass that throws while writing state leaves the counter unrecorded, so the next hint announces the turn.
+test('a turn is announced by a later hint after a state write failed', async (t) => {
+  const { host, app, sse } = await setup(t);
+  t.mock.method(console, 'error', () => {});
+  streamTurn(host, 'r1', 'lost once');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10 });
+  const update = app.deps.state.update;
+  app.deps.state.update = async () => { throw new Error('disk full'); };
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse), []);
+  app.deps.state.update = update;
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['lost once']);
+});
+
+// Invariant: a settled row with no usable liveTurnEnds is reconciled on every hint, and logged once per conductor.
+test('a settled row with no liveTurnEnds announces every turn, logging once', async (t) => {
+  const { host, app, sse } = await setup(t);
+  const logged = t.mock.method(console, 'error', () => {});
+  delete rowOf(host).liveTurnEnds;
+  for (const n of [1, 2, 3]) {
+    streamTurn(host, `r${n}`, `turn ${n}`);
+    await hint(host, app, sse);
+  }
+  assert.deepEqual(announces(sse).map((a) => a.text), ['turn 1', 'turn 2', 'turn 3']);
+  assert.equal(logged.mock.calls.filter((c) => String(c.arguments[0]).includes('cond-a')).length, 1);
+});
+
+// Invariant: a conductor busy only through displayStatus running, or only through waitingOnJob, is not read until that clears.
+for (const [field, busy, clear] of [['displayStatus', 'running', 'idle'], ['waitingOnJob', true, false]]) {
+  test(`a turn end while ${field} is ${busy} is announced once, when it clears`, async (t) => {
+    const { host, app, sse } = await setup(t);
+    streamTurn(host, 'r1', 'held back');
+    host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, [field]: busy });
+    const reads = eventReads(host);
+    await hint(host, app, sse);
+    assert.deepEqual(announces(sse), []);
+    assert.equal(eventReads(host), reads);
+    host.setRow('cond-a', { [field]: clear });
+    await hint(host, app, sse);
+    assert.deepEqual(announces(sse).map((a) => a.text), ['held back']);
+  });
+}
+
+// Invariant: a counter that goes backwards (a fresh host instance) still announces the new turn.
+test('a liveTurnEnds that resets to a lower value announces the new turn', async (t) => {
+  const { host, app, sse } = await setup(t);
+  streamTurn(host, 'r1', 'before the restart');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 3 });
+  await hint(host, app, sse);
+  streamTurn(host, 'r2', 'after the restart');
+  host.setRow('cond-a', { liveTurnEnds: 0 });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['before the restart', 'after the restart']);
+});
+
+// Invariant: a conductor pruned and added again starts with no remembered counter, so its next turn is announced even at the same count.
+test('a conductor re-added after a prune has its next turn announced at an unchanged counter', async (t) => {
+  const { host, app, sse } = await setup(t);
+  streamTurn(host, 'r1', 'first');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1 });
+  await hint(host, app, sse);
+  host.setRow('cond-a', { project: 'code-live' });
+  await app.deps.announcer.reconcileRows();
+  assert.equal(cursor(app), undefined, 'pruned');
+  host.setRow('cond-a', { project: '.conduct' });
+  await app.deps.announcer.watch('cond-a');
+  streamTurn(host, 'r2', 'second');
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['first', 'second']);
+});
