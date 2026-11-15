@@ -17,9 +17,11 @@ export const CLOSE = {
   TOO_BIG: 1009,
   INTERNAL: 1011,
   BAD_REQUEST: 4400,
+  RATE_LIMITED: 4429,
   SUPERSEDED: 4409,
   SESSION_FAILED: 4500,
   SLOW_CONSUMER: 4508,
+  UPSTREAM_STALLED: 4509,
 };
 
 // {ok:false, status} for a request that must be refused before the upgrade, else

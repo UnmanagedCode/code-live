@@ -124,7 +124,8 @@ A watch (Wear OS) can start a full voice session with one tap, through the backe
 
 - **Same as the page:** the model catalog (default: the first pinned model; the watch may name another), the voice and custom instructions from Settings, the tools, the system prompt, tool calls, and spoken conductor announcements.
 - **One watch at a time.** A new connection replaces the old one.
-- **A dropped connection resumes within 2 minutes.** The watch reconnects with its resume token and keeps the same session. After 2 minutes, or after the user hangs up, the next connection starts a new conversation.
+- **Limits:** audio faster than real time is dropped, a Gemini connection that stops accepting audio detaches the watch (it can resume), and more than 10 connection attempts a minute are refused.
+- **A dropped connection resumes within 2 minutes.** The watch reconnects with its resume token and the session is reopened with the stored resumption handle (`ready.resumed` reports it). After 2 minutes, or after the user hangs up, the next connection starts a new conversation.
 - **Updates made while the watch was away are spoken after it reconnects:** the 10 newest, in order, preceded by a spoken note when older ones were dropped.
 - **Page and watch together:** both speak every announcement, and the watch conversation does not appear in the page's transcript.
 - **Use earbuds:** the server does no echo handling, so speaker audio that leaks into the microphone can make Gemini interrupt itself.

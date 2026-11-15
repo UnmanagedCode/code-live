@@ -55,6 +55,8 @@ export async function startFakeGemini() {
         messages,
         send: (obj) => ws.send(Buffer.from(JSON.stringify(obj)), { binary: true }),
         close: (code = 1000, reason) => ws.close(code, reason),
+        // The peer stops reading: its receive buffer fills and the client's sends back up.
+        stopReading: () => ws._socket.pause(),
         // Resolves with the next (or an already received, unconsumed) client
         // message matching `predicate`.
         next(predicate = () => true) {

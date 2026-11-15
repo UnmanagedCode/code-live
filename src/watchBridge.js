@@ -3,13 +3,21 @@
 // over one WebSocket. At most one session exists per process:
 //   none -> attached (socket + Live session) <-> detached (no socket, no Gemini
 //   connection, resume handle and announcement queue kept) -> none.
-// A resume token is random, single-use and never logged.
+// A resume token is random, valid until the next `ready` is sent, and never logged.
 import { randomBytes as nodeRandomBytes, timingSafeEqual } from 'node:crypto';
 import { createLiveSession } from '../frontend/src/lib/liveSession.js';
 import { formatAnnouncement } from '../frontend/src/lib/announcements.js';
 import { audioFrameToBase64, CLOSE, INPUT_RATE, OUTPUT_RATE } from './watchProtocol.js';
 
 export const RESUME_GRACE_MS = 120000;
+// Inbound watch audio is held to real time (PCM16 mono at 16 kHz) plus a burst; the excess is dropped.
+export const AUDIO_BYTES_PER_SEC = 32000;
+export const AUDIO_BURST_BYTES = 64000;
+// Bytes the Gemini socket may hold unsent before the watch is detached (resumable).
+export const MAX_UPSTREAM_BUFFERED_BYTES = 1024 * 1024;
+// Connection attempts (fresh or resume; each mints a Gemini token) allowed per sliding window.
+export const MAX_CONNECTS = 10;
+export const CONNECT_WINDOW_MS = 60000;
 export const MAX_QUEUED_ANNOUNCEMENTS = 10;
 // Spoken after a reconnect when older updates were dropped. It must not start with the
 // conductor-update prefix (it is not a conductor), and asks only for reads.
@@ -17,9 +25,11 @@ export const DROPPED_MARKER = (n) => `code-live notice: ${n} earlier conductor u
 
 const MINT_CODES = new Set(['NO_API_KEY', 'GEMINI_ERROR', 'UNKNOWN_MODEL']);
 const defaultTimers = { setTimeout: (...a) => setTimeout(...a), clearTimeout: (t) => clearTimeout(t) };
+const defaultNow = () => performance.now();
 const defaultLog = (line) => console.log(`code-live: ${line}`);
 
-export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers = defaultTimers, randomBytes = nodeRandomBytes, log = defaultLog, resumeGraceMs = RESUME_GRACE_MS, maxQueued = MAX_QUEUED_ANNOUNCEMENTS }) {
+export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers = defaultTimers, randomBytes = nodeRandomBytes, log = defaultLog, resumeGraceMs = RESUME_GRACE_MS, maxQueued = MAX_QUEUED_ANNOUNCEMENTS, maxUpstreamBuffered = MAX_UPSTREAM_BUFFERED_BYTES, now = defaultNow }) {
+  const connects = []; // times of recent connection attempts
   let sess = null; // { token, model, handle, queue, dropped, grace, att, live, lastMintCode }
 
   const newToken = () => randomBytes(32).toString('base64url');
@@ -30,6 +40,16 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
   function clearGrace(s) {
     if (s.grace) timers.clearTimeout(s.grace);
     s.grace = null;
+  }
+
+  const noteDrops = (att) => { if (att?.audioDropped) log(`watch: dropped ${att.audioDropped} audio frame(s) over the real-time rate`); };
+
+  function connectAllowed() {
+    const t = now();
+    while (connects.length > 0 && t - connects[0] >= CONNECT_WINDOW_MS) connects.shift();
+    if (connects.length >= MAX_CONNECTS) return false;
+    connects.push(t);
+    return true;
   }
 
   // Detaches the Live session, keeping its latest resume handle on `s`.
@@ -47,6 +67,7 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
     clearGrace(s);
     const att = s.att;
     s.att = null;
+    noteDrops(att);
     if (att && !att.dead) {
       att.dead = true;
       att.ws.close(closeCode, reason);
@@ -58,6 +79,7 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
 
   function detach(s, code) {
     log(`watch: socket lost (code ${code})`);
+    noteDrops(s.att);
     s.att = null;
     releaseLive(s);
     s.grace = timers.setTimeout(() => {
@@ -175,6 +197,13 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
   return {
     // `request` is parseWatchRequest's {model, resumeToken}.
     attach(ws, { model, resumeToken }) {
+      if (!connectAllowed()) {
+        log('watch: refused a connection (rate limit)');
+        ws.on('error', () => {});
+        sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Too many connection attempts; wait a minute.' });
+        ws.close(CLOSE.RATE_LIMITED, 'RATE_LIMITED');
+        return;
+      }
       const resume = sess !== null && resumeToken !== null && tokensEqual(sess.token, resumeToken);
       let s;
       if (resume) {
@@ -190,14 +219,29 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
         if (sess) end(sess, CLOSE.SUPERSEDED, 'SUPERSEDED');
         s = sess = { token: newToken(), model, handle: null, queue: [], dropped: 0, grace: null, att: null, live: null, lastMintCode: null };
       }
-      const att = { ws, ready: false, dead: false, speaking: false, lastDetail: undefined };
+      const att = { ws, ready: false, dead: false, speaking: false, lastDetail: undefined, tokens: AUDIO_BURST_BYTES, refilled: now(), audioDropped: 0 };
       s.att = att;
 
       ws.on('message', (data, isBinary) => {
         if (att.dead) return;
         const b64 = isBinary ? audioFrameToBase64(data) : null;
         if (b64 === null) { end(s, isBinary ? CLOSE.INVALID_PAYLOAD : CLOSE.UNSUPPORTED_DATA, isBinary ? 'bad audio frame' : 'text frame'); return; }
-        if (att.ready) s.live?.sendAudio(b64);
+        if (!att.ready || !s.live) return;
+        const t = now();
+        att.tokens = Math.min(AUDIO_BURST_BYTES, att.tokens + ((t - att.refilled) * AUDIO_BYTES_PER_SEC) / 1000);
+        att.refilled = t;
+        if (data.length > att.tokens) { // audio is droppable
+          if (att.audioDropped++ === 0) log('watch: audio over the real-time rate is being dropped');
+          return;
+        }
+        att.tokens -= data.length;
+        s.live.sendAudio(b64);
+        if (s.live.bufferedAmount > maxUpstreamBuffered) {
+          log('watch: Gemini is not keeping up with the audio');
+          att.dead = true;
+          ws.close(CLOSE.UPSTREAM_STALLED, 'UPSTREAM_STALLED');
+          detach(s, CLOSE.UPSTREAM_STALLED);
+        }
       });
       ws.on('error', (e) => {
         // `ws` closes 1009 itself for an oversized frame; every other error is followed by a close.

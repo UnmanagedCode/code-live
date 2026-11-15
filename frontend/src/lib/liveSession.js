@@ -166,6 +166,8 @@ export function createLiveSession({
   return {
     get state() { return state; },
     get micPaused() { return paused; },
+    // Bytes the current socket has accepted but not yet sent (0 without a socket).
+    get bufferedAmount() { return ws?.bufferedAmount ?? 0; },
     // The latest resumption handle; null before one arrives and after disconnect().
     get resumeHandle() { return handle; },
 

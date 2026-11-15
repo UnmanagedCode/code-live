@@ -46,20 +46,19 @@ for (const model of MODELS) {
     assert.ok(key, 'GEMINI_API_KEY must be set');
     const config = loadConfig({ CONDUCTOR_PLUGIN_DATA_DIR: '/nonexistent/code-live', CONDUCTOR_URL: 'http://127.0.0.1:1' });
     const gemini = createGemini({ base: config.geminiBase, wsUrl: config.geminiWsUrl, keyStore: { get: async () => key }, prefsStore });
-    const bridge = createWatchBridge({
-      mintToken: (modelId, resumeHandle) => gemini.mintToken({ modelId, resumeHandle }),
-      callTool: async () => ({ ok: true, sessions: [] }),
-      log: () => {},
-    });
-    const upgrade = createWatchUpgrade({ bridge, log: () => {} });
-    const server = http.createServer((_req, res) => res.writeHead(404).end());
-    server.on('upgrade', (req, socket, head) => upgrade.handle(req, socket, head));
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    t.after(async () => { upgrade.closeAll(); server.closeAllConnections(); await new Promise((r) => server.close(r)); });
-    const url = `ws://127.0.0.1:${server.address().port}/api/watch?model=${model.id}`;
-
     const results = [];
     for (let run = 1; run <= RUNS; run++) {
+      // A bridge per run: the bridge caps connection attempts per minute, and a run makes two.
+      const bridge = createWatchBridge({
+        mintToken: (modelId, resumeHandle) => gemini.mintToken({ modelId, resumeHandle }),
+        callTool: async () => ({ ok: true, sessions: [] }),
+        log: () => {},
+      });
+      const upgrade = createWatchUpgrade({ bridge, log: () => {} });
+      const server = http.createServer((_req, res) => res.writeHead(404).end());
+      server.on('upgrade', (req, socket, head) => upgrade.handle(req, socket, head));
+      await new Promise((r) => server.listen(0, '127.0.0.1', r));
+      const url = `ws://127.0.0.1:${server.address().port}/api/watch?model=${model.id}`;
       const a = client(url);
       const ready = await waitFor(() => a.frames.find((f) => !f.binary && f.msg.type === 'ready'), { timeoutMs: TIMEOUT, what: 'ready' });
       for (let i = 0; i < 10; i++) a.ws.send(Buffer.alloc(3200)); // 1 s of silence at 16 kHz
@@ -74,6 +73,9 @@ for (const model of MODELS) {
       const secondAudio = await spoken(b.frames, 0);
       b.ws.close(1000);
       await b.closed;
+      upgrade.closeAll();
+      server.closeAllConnections();
+      await new Promise((r) => server.close(r));
       results.push({ run, resumed: ready2.msg.resumed, firstAudio, secondAudio });
     }
     const resumed = results.filter((r) => r.resumed).length;

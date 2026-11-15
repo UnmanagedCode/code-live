@@ -5,10 +5,19 @@ import { WebSocketServer } from 'ws';
 import { parseWatchRequest, MAX_AUDIO_FRAME_BYTES, CLOSE } from './watchProtocol.js';
 
 const REASONS = { 400: 'Bad Request', 403: 'Forbidden', 404: 'Not Found' };
-const defaultTimers = { setInterval: (...a) => setInterval(...a), clearInterval: (t) => clearInterval(t) };
+export const PING_INTERVAL_MS = 20000;
+export const MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
+// After closeAll's 1001, a socket whose peer has not finished closing is terminated after this long.
+export const CLOSE_GRACE_MS = 2000;
+const CLOSED = 3;
+const defaultTimers = {
+  setInterval: (...a) => setInterval(...a),
+  clearInterval: (t) => clearInterval(t),
+  setTimeout: (...a) => setTimeout(...a),
+};
 const defaultLog = (line) => console.log(`code-live: ${line}`);
 
-export function createWatchUpgrade({ bridge, pingIntervalMs = 20000, maxBufferedBytes = 2 * 1024 * 1024, timers = defaultTimers, log = defaultLog }) {
+export function createWatchUpgrade({ bridge, pingIntervalMs = PING_INTERVAL_MS, maxBufferedBytes = MAX_BUFFERED_BYTES, closeGraceMs = CLOSE_GRACE_MS, timers = defaultTimers, log = defaultLog }) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_AUDIO_FRAME_BYTES, perMessageDeflate: false, clientTracking: false });
   const alive = new Map(); // open sockets -> answered the last ping
   let ticker = null;
@@ -61,8 +70,14 @@ export function createWatchUpgrade({ bridge, pingIntervalMs = 20000, maxBuffered
     },
     adopt,
     closeAll() {
+      const open = [...alive.keys()];
       bridge.closeAll();
-      for (const ws of alive.keys()) ws.close(CLOSE.GOING_AWAY, 'going away');
+      for (const ws of open) ws.close(CLOSE.GOING_AWAY, 'going away');
+      // A half-open peer never completes the close handshake, which would hold shutdown up.
+      if (open.length > 0) {
+        const t = timers.setTimeout(() => { for (const ws of open) if (ws.readyState !== CLOSED) ws.terminate(); }, closeGraceMs);
+        t.unref?.();
+      }
       if (ticker) { timers.clearInterval(ticker); ticker = null; }
       alive.clear();
       wss.close();

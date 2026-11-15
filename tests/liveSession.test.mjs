@@ -509,3 +509,14 @@ test('connect accepts a resume handle and exposes the latest one', async (t) => 
   assert.deepEqual(mints(gemini)[1].body.bidiGenerateContentSetup.sessionResumption, {}, 'the page path sends no handle');
   assert.equal(session.resumeHandle, null);
 });
+
+// Invariant: bufferedAmount reads the current socket's unsent bytes: 0 with no socket, a number while live.
+test('bufferedAmount is 0 without a socket and a byte count while live', async (t) => {
+  const { session } = await setup(t);
+  assert.equal(session.bufferedAmount, 0);
+  await session.connect('gemini-3.8-live');
+  assert.equal(typeof session.bufferedAmount, 'number');
+  assert.ok(session.bufferedAmount >= 0);
+  session.disconnect();
+  assert.equal(session.bufferedAmount, 0);
+});

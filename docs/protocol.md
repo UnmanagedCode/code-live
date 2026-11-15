@@ -297,12 +297,14 @@ A WebSocket for a thin audio client (the Wear OS watch). The backend holds the G
 | `400` / `426` | `ws` | malformed WebSocket handshake |
 | `503` | code-conductor | the backend is not running |
 
+**Retrying a refused handshake:** a `5xx` from any hop (code-conductor's `503` while the backend starts, `502`/`504` from the Funnel or code-hub) is retryable with back-off; a `4xx` is not.
+
 **Watch → server:**
 
 | frame | content |
 |---|---|
-| binary | raw PCM16 little-endian mono at **16 000 Hz**; 100 ms = 3200 bytes recommended. Accepted: an even length of 2 … `MAX_AUDIO_FRAME_BYTES` (16 000, 500 ms). Audio sent before `ready`, or during `state: reconnecting`, is discarded |
-| text | not accepted: close `1003` |
+| binary | raw PCM16 little-endian mono at **16 000 Hz**; 100 ms = 3200 bytes recommended. Accepted: an even length of 2 … `MAX_AUDIO_FRAME_BYTES` (16 000, 500 ms). Audio sent before `ready`, or during `state: reconnecting`, is discarded. Audio is held to real time: `AUDIO_BYTES_PER_SEC` (32 000 B/s) with a burst of `AUDIO_BURST_BYTES` (64 000 B); a frame that exceeds the allowance is dropped without a reply |
+| text | not accepted: close `1003` (a text frame over `MAX_AUDIO_FRAME_BYTES` closes `1009`, like any frame) |
 | close `1000` | the user hung up: the session ends and is not resumable |
 
 **Server → watch:**
@@ -328,20 +330,34 @@ A watch ignores unknown `type` values.
 |---|---|---|---|
 | 1000 | normal | no | reply to its own 1000 |
 | 1001 | going away (backend stopping) | no (state is in memory) | reconnect fresh after a back-off |
-| 1003 | text frame sent | no | fix the client |
+| 1003 | text frame within `MAX_AUDIO_FRAME_BYTES` | no | fix the client |
 | 1007 | empty or odd-length audio frame | no | fix the client |
-| 1009 | audio frame over `MAX_AUDIO_FRAME_BYTES` | no | fix the client |
+| 1009 | any frame, text or binary, over `MAX_AUDIO_FRAME_BYTES` | no | fix the client |
 | 1011 | internal error | no | reconnect fresh |
 | 4400 | `BAD_REQUEST`: unknown `model` (after an `error` frame) | no | fix the request |
-| 4409 | `SUPERSEDED`: another watch connection took over | no | stop; do not fight the newer one |
+| 4409 | `SUPERSEDED`: another connection took over (a fresh connect, or a resume that reused the token) | no | stop; do not fight the newer one. On a connection the client has already abandoned, treat it as stale, not fatal |
+| 4429 | `RATE_LIMITED`: more than `MAX_CONNECTS` (10) connection attempts in `CONNECT_WINDOW_MS` (60 s), after an `error` frame `RATE_LIMITED` | no | wait for the window to pass, then retry; the live session, if any, is untouched |
 | 4500 | `SESSION_FAILED` (after an `error` frame) | no | show `message`; reconnect fresh on the user's tap |
 | 4508 | `SLOW_CONSUMER`: more than `maxBufferedBytes` (2 MiB) unsent | yes | resume; the close frame is best-effort, so the watch may see only a dropped socket |
+| 4509 | `UPSTREAM_STALLED`: the Gemini connection holds more than `MAX_UPSTREAM_BUFFERED_BYTES` (1 MiB) of unsent audio | yes | resume |
 
 **Session, resume and queue:**
 
 - **One session per backend process.** A connection without a matching token ends any existing session (an attached socket gets `4409`) and starts a new one.
-- **Detach:** any socket loss other than a watch close `1000` (no close frame, a missed pong, `4508`, any other code from the watch) closes the Gemini connection at once and keeps the resumption handle for `RESUME_GRACE_MS` (120 s).
-- **Resume:** reconnect within that window with `X-Code-Live-Resume`. The token is random, single-use, held in memory and never logged; each `ready` issues a new one, and the previous token stops working when `ready` is sent. An expired, used or unknown token is a fresh connection (`resumed:false`). If Gemini refuses the handle, the bridge starts one fresh session and reports `resumed:false`. Suggested back-off: 0.5 s, 1 s, 2 s, 4 s … within the window, then a fresh connect.
+- **Detach:** any socket loss other than a watch close `1000` (no close frame, a missed pong, `4508`, `4509`, any other code from the watch) closes the Gemini connection at once and keeps the resumption handle for `RESUME_GRACE_MS` (120 s).
+- **Resume:** reconnect within that window with `X-Code-Live-Resume`.
+  - **Token validity:** a token stays valid until the next `ready` is sent. The token is random, held in memory and never logged; each `ready` issues a new one and invalidates the previous.
+  - **A drop between upgrade and `ready` does not spend the token:** present the same token again.
+  - **A second use of the token while an earlier attempt is still connecting** supersedes the earlier attempt (`4409` to that earlier socket) and continues the same session. A client must treat a `4409` on a connection it has already abandoned as stale, not fatal.
+  - An expired or unknown token (including one replaced by a later `ready`) is a fresh connection (`resumed:false`).
+  - If Gemini refuses the handle, the bridge starts one fresh session and reports `resumed:false`.
+  - Suggested back-off: 0.5 s, 1 s, 2 s, 4 s … within the window, then a fresh connect.
+- **After the window the server keeps no state and no bound** on fresh reconnects beyond the connection-rate cap below; how long to keep reconnecting is the client's choice.
+- **Connection-rate cap:** each connection attempt, fresh or resume, mints a Gemini token, so at most `MAX_CONNECTS` (10) are accepted per sliding `CONNECT_WINDOW_MS` (60 s). A refused attempt gets an `error` frame `RATE_LIMITED`, then close `4429`, and does not touch the live session.
+- **Upstream bounds:** inbound audio is held to real time (see above). If the Gemini connection's unsent backlog exceeds `MAX_UPSTREAM_BUFFERED_BYTES` the watch is detached with close `4509` and can resume.
+- **The server sends `1000` only to echo the watch's own `1000`.** It never closes with an unprompted `1000`; a session the server ends is `4500`, `4409`, `1001` or `1011`.
+- **Shutdown:** the server closes every watch socket with `1001`, and terminates a socket whose peer has not finished closing after `CLOSE_GRACE_MS` (2 s).
+- **Pings and compression:** a client-initiated ping is answered with a pong, and a `permessage-deflate` offer is declined (nothing is negotiated). Both are harmless.
 - **Conductor updates** use `formatAnnouncement` (the text the page injects; see [Live socket](#live-socket)). Spoken at once while live; otherwise (connecting, reconnecting, detached) queued, at most `MAX_QUEUED_ANNOUNCEMENTS` (10) newest. On the next `live`, the bridge sends `DROPPED_MARKER(n)` first when older ones were dropped (it starts with `code-live notice:` so it cannot pose as a conductor and asks only for reads), then the queue in order.
 - **Echo:** the server does no echo handling. The watch captures with `VOICE_COMMUNICATION` and an echo canceller where available; barge-in is Gemini's own activity detection.
 - **Never logged:** the request URL, headers (`Authorization` included) and the token. Log lines are fixed strings and close codes.

@@ -2,10 +2,12 @@
 // Gemini Live session. Upstream PCM reaches Gemini as realtimeInput audio (only
 // once `ready`); Gemini audio, turn and tool events come back as the documented
 // frames in order; conductor updates are injected as the page's text; a dropped
-// socket is resumable once for the grace period with a rotating single-use token,
+// socket is resumable once for the grace period with a rotating token,
 // updates made meanwhile are queued (bounded, with a drop note); an Origin, a
-// wrong path or a bad frame is refused; one watch session exists at a time; and
-// no frame or log line carries the Gemini key, the resume token or Authorization.
+// wrong path or a bad frame is refused; one watch session exists at a time; the
+// upstream leg is bounded (real-time audio rate, Gemini socket backlog, connection
+// rate); and no frame or log line carries the Gemini key, the resume token or
+// Authorization.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
@@ -13,9 +15,10 @@ import http from 'node:http';
 import { WebSocket } from 'ws';
 import { formatAnnouncement } from '../frontend/src/lib/announcements.js';
 import { MODELS } from '../src/models.js';
-import { RESUME_TOKEN_RE, MAX_AUDIO_FRAME_BYTES } from '../src/watchProtocol.js';
-import { DROPPED_MARKER } from '../src/watchBridge.js';
-import { createWatchUpgrade } from '../src/watchUpgrade.js';
+import net from 'node:net';
+import { RESUME_TOKEN_RE, MAX_AUDIO_FRAME_BYTES, parseWatchRequest, CLOSE } from '../src/watchProtocol.js';
+import { DROPPED_MARKER, RESUME_GRACE_MS, MAX_QUEUED_ANNOUNCEMENTS, AUDIO_BYTES_PER_SEC, AUDIO_BURST_BYTES, MAX_UPSTREAM_BUFFERED_BYTES, MAX_CONNECTS, CONNECT_WINDOW_MS } from '../src/watchBridge.js';
+import { createWatchUpgrade, PING_INTERVAL_MS, MAX_BUFFERED_BYTES, CLOSE_GRACE_MS } from '../src/watchUpgrade.js';
 import { startFakeGemini } from './fakes/fakeGemini.mjs';
 import { startFakeHost } from './fakes/fakeHost.mjs';
 import { startApp, req, sseClient, callTool, waitFor, SENTINEL_KEY, CONDUCTOR_A, WORKER } from './helpers.mjs';
@@ -28,7 +31,8 @@ const logs = []; // every line the bridge and transport logged
 function fakeTimers() {
   const queue = [];
   return {
-    setTimeout(fn) { const h = { fn, unref() {} }; queue.push(h); return h; },
+    delays: [],
+    setTimeout(fn, ms) { const h = { fn, unref() {} }; this.delays.push(ms); queue.push(h); return h; },
     clearTimeout(h) { const i = queue.indexOf(h); if (i >= 0) queue.splice(i, 1); },
     fire() { for (const h of queue.splice(0)) h.fn(); },
     pending: () => queue.length,
@@ -36,16 +40,28 @@ function fakeTimers() {
 }
 function fakeIntervals() {
   let fn = null;
+  const timeouts = [];
   return {
-    setInterval(f) { fn = f; return { unref() {} }; },
+    intervalMs: null,
+    setInterval(f, ms) { fn = f; this.intervalMs = ms; return { unref() {} }; },
     clearInterval() { fn = null; },
     tick() { fn?.(); },
+    setTimeout(f, ms) { const h = { f, ms, unref() {} }; timeouts.push(h); return h; },
+    timeouts,
+    fireTimeouts() { for (const h of timeouts.splice(0)) h.f(); },
   };
 }
 
+// Holds Gemini token mints (and so every Live connect) until released.
+function makeGate() {
+  let open = Promise.resolve();
+  let release = () => {};
+  return { hold() { open = new Promise((r) => { release = r; }); }, release() { release(); }, wait: () => open };
+}
+
 // A fake watch: a `ws` client that records frames.
-function watchClient(app, { query = '', headers = {}, autoPong = true, path = '/api/watch' } = {}) {
-  const ws = new WebSocket(app.url.replace('http', 'ws') + path + query, { headers, autoPong });
+function watchClient(app, { query = '', headers = {}, autoPong = true, path = '/api/watch', perMessageDeflate = false } = {}) {
+  const ws = new WebSocket(app.url.replace('http', 'ws') + path + query, { headers, autoPong, perMessageDeflate });
   const frames = [];
   ws.on('error', () => {});
   ws.on('message', (data, binary) => {
@@ -78,7 +94,12 @@ function watchClient(app, { query = '', headers = {}, autoPong = true, path = '/
 async function setup(t, { watch = {}, watchUpgrade = {}, key = true } = {}) {
   const gemini = await startFakeGemini();
   const host = await startFakeHost({ instances: [CONDUCTOR_A, WORKER] });
-  const app = await startApp({ gemini, host, watch: { log: (l) => logs.push(l), ...watch }, watchUpgrade: { log: (l) => logs.push(l), ...watchUpgrade } });
+  const gate = makeGate();
+  const clock = { t: 1000, now: () => clock.t };
+  let appRef;
+  const mintToken = async (modelId, resumeHandle) => { await gate.wait(); return appRef.deps.gemini.mintToken({ modelId, resumeHandle }); };
+  const app = await startApp({ gemini, host, watch: { log: (l) => logs.push(l), now: clock.now, mintToken, ...watch }, watchUpgrade: { log: (l) => logs.push(l), ...watchUpgrade } });
+  appRef = app;
   if (key) assert.equal((await req(`${app.url}/api/settings/api-key`, { method: 'PUT', body: { apiKey: SENTINEL_KEY } })).status, 200);
   const clients = [];
   const connect = (opts) => { const c = watchClient(app, opts); clients.push(c); return c; };
@@ -89,7 +110,7 @@ async function setup(t, { watch = {}, watchUpgrade = {}, key = true } = {}) {
     await gemini.close();
   });
   const mints = () => gemini.requests.filter((r) => r.url === '/v1beta/auth_tokens');
-  return { gemini, host, app, connect, mints };
+  return { gemini, host, app, connect, mints, gate, clock };
 }
 
 const pcm = (n, seed = 1) => Buffer.from(Array.from({ length: n }, (_, i) => (i * 7 + seed) % 251));
@@ -153,6 +174,9 @@ test('interrupted arrives after the audio that preceded it', async (t) => {
   s.send({ serverContent: { interrupted: true } });
   await c.nextJson('interrupted');
   assert.deepEqual(c.types().slice(1), ['speaking', 'binary', 'interrupted']);
+  s.send({ serverContent: { modelTurn: { parts: [audioPart(pcm(960, 2))] } } });
+  await waitFor(() => c.frames.length === 6, { what: 'the next turn' });
+  assert.deepEqual(c.types().slice(1), ['speaking', 'binary', 'interrupted', 'speaking', 'binary'], 'the turn after an interruption announces itself');
 });
 
 test('tool calls round-trip through the shared tool dispatcher', async (t) => {
@@ -211,7 +235,7 @@ test('Gemini-side resumption keeps the watch socket and the conversation', async
   assert.equal(c.ws.readyState, WebSocket.OPEN);
 });
 
-test('a dropped socket resumes with the handle and a fresh single-use token; queued updates follow ready', async (t) => {
+test('a dropped socket resumes with the handle and a new token; queued updates follow ready', async (t) => {
   const { gemini, app, connect, mints } = await setup(t);
   const c1 = connect({ headers: { Authorization: 'Basic ' + Buffer.from('user:pw-SECRET-xyz').toString('base64') } });
   const r1 = await c1.ready();
@@ -237,7 +261,7 @@ test('a dropped socket resumes with the handle and a fresh single-use token; que
   assert.deepEqual(textMsgs(s1), [formatAnnouncement(first), formatAnnouncement(second)]);
 
   const c3 = connect({ headers: { 'X-Code-Live-Resume': r1.resumeToken } });
-  assert.equal((await c3.ready()).resumed, false, 'a used token starts a new conversation');
+  assert.equal((await c3.ready()).resumed, false, 'a token replaced by a later ready no longer resumes');
   assert.equal(await c2.closed, 4409);
 });
 
@@ -251,11 +275,21 @@ test('a bounded queue keeps the newest updates and leads with the drop note', as
   const a = (i) => ({ sessionId: 'cond-a', title: 'Alpha plan', text: `update ${i}` });
   for (let i = 1; i <= 4; i++) app.deps.watch.announce(a(i));
   const c2 = connect({ headers: { 'X-Code-Live-Resume': r1.resumeToken } });
-  await c2.ready();
+  assert.equal((await c2.ready()).resumed, false, 'Gemini never sent a handle, so the resume is a new conversation');
   const s1 = await gemini.session(1);
   await waitFor(() => textMsgs(s1).length === 3, { what: 'marker and two updates' });
   assert.deepEqual(textMsgs(s1), [DROPPED_MARKER(2), formatAnnouncement(a(3)), formatAnnouncement(a(4))]);
   assert.ok(!DROPPED_MARKER(2).startsWith('CONDUCTOR UPDATE'));
+
+  // The flush drained the queue and the drop count: a later recycle replays nothing.
+  resumptionUpdate(s1, 'h1');
+  s1.send({ goAway: {} });
+  assert.equal((await c2.nextJson('state')).state, 'reconnecting');
+  assert.equal((await c2.nextJson('state')).state, 'live');
+  const s2 = await gemini.session(2);
+  c2.ws.send(pcm(3200)); // on the same Gemini socket after any flushed text, so text would be seen first
+  await s2.next((m) => m.realtimeInput?.audio);
+  assert.deepEqual(textMsgs(s2), []);
 });
 
 test('the grace period ends a detached session', async (t) => {
@@ -345,7 +379,9 @@ test('bad frames and request values close with their codes', async (t) => {
   assert.equal(await closeCode((ws) => ws.send('hello')), 1003);
   assert.equal(await closeCode((ws) => ws.send(Buffer.alloc(3))), 1007);
   assert.equal(await closeCode((ws) => ws.send(Buffer.alloc(0))), 1007);
-  assert.equal(await closeCode((ws) => ws.send(Buffer.alloc(MAX_AUDIO_FRAME_BYTES + 2))), 1009);
+  assert.equal(await closeCode((ws) => ws.send(Buffer.alloc(16002))), 1009);
+  assert.equal(await closeCode((ws) => ws.send('x'.repeat(16002))), 1009, 'a text frame over the limit is 1009, not 1003');
+  assert.equal(await closeCode((ws) => ws.send('x'.repeat(16000))), 1003, 'a text frame within the limit is 1003');
   const bad = connect({ query: '?model=nope' });
   const err = await bad.nextJson('error');
   assert.equal(err.code, 'UNKNOWN_MODEL');
@@ -380,7 +416,8 @@ test('a second fresh connection supersedes the first', async (t) => {
 });
 
 test('closeAll closes the watch with 1001 and ends the session', async (t) => {
-  const { gemini, app, connect } = await setup(t);
+  const timers = fakeTimers();
+  const { gemini, app, connect } = await setup(t, { watch: { timers } });
   const c = connect();
   const r = await c.ready();
   const s0 = await gemini.session(0);
@@ -390,23 +427,44 @@ test('closeAll closes the watch with 1001 and ends the session', async (t) => {
   assert.ok(RESUME_TOKEN_RE.test(r.resumeToken));
 });
 
-test('a consumer with too much unsent data is closed 4508 and the bridge sees the socket go', async () => {
-  const attached = [];
-  const detached = [];
-  const bridge = { attach: (ws, request) => { attached.push(request); ws.on('close', (code) => detached.push(code)); }, closeAll() {} };
-  const up = createWatchUpgrade({ bridge, maxBufferedBytes: 100, timers: fakeIntervals(), log: () => {} });
-  const stub = Object.assign(new EventEmitter(), {
+test('closeAll ends a detached session too: its grace timer is cleared and its token is dead', async (t) => {
+  const timers = fakeTimers();
+  const { gemini, app, connect } = await setup(t, { watch: { timers } });
+  const c1 = connect();
+  const r1 = await c1.ready();
+  const s0 = await gemini.session(0);
+  c1.ws.terminate();
+  await s0.closed;
+  assert.equal(timers.pending(), 1);
+  app.deps.watchUpgrade.closeAll();
+  assert.equal(timers.pending(), 0);
+  assert.match(r1.resumeToken, RESUME_TOKEN_RE);
+});
+
+// A stand-in for a `ws` socket. `closesOnClose` models a peer that completes the close handshake.
+function stubSocket({ closesOnClose = false } = {}) {
+  return Object.assign(new EventEmitter(), {
     readyState: 1,
     bufferedAmount: 0,
     sent: [],
     closes: [],
+    terminated: 0,
     send(data) { this.sent.push(data); },
-    close(code, reason) { this.closes.push([code, reason]); },
-    terminate() { this.emit('close', 1006); },
+    close(code, reason) {
+      this.closes.push([code, reason]);
+      if (closesOnClose) { this.readyState = 3; this.emit('close', code); }
+    },
+    terminate() { this.terminated++; this.readyState = 3; this.emit('close', 1006); },
     ping() {},
   });
+}
+const spyBridge = (detached = []) => ({ attach: (ws) => { ws.on('close', (code) => detached.push(code)); }, closeAll() {} });
+
+test('a consumer with too much unsent data is closed 4508 and the bridge sees the socket go', async () => {
+  const detached = [];
+  const up = createWatchUpgrade({ bridge: spyBridge(detached), maxBufferedBytes: 100, timers: fakeIntervals(), log: () => {} });
+  const stub = stubSocket();
   up.adopt(stub, { model: 'm', resumeToken: null });
-  assert.equal(attached.length, 1);
   stub.send('a');
   stub.bufferedAmount = 100;
   stub.send('b');
@@ -436,6 +494,293 @@ test('the page path is unchanged while a watch is attached', async (t) => {
   await callTool(app, 'send_to_conductor', { session: 'cond-a', text: 'go' });
   host.finishTurn('cond-a', 'still announced');
   assert.equal((await sse.next('announce')).data.text, 'still announced');
+});
+
+const resumeWith = (token, extra = {}) => ({ headers: { 'X-Code-Live-Resume': token }, ...extra });
+const sendAudioFrames = (c, n, size) => { for (let i = 1; i <= n; i++) c.ws.send(pcm(size, i)); };
+
+test('the documented bounds are these literal values', () => {
+  assert.deepEqual(
+    [MAX_AUDIO_FRAME_BYTES, RESUME_GRACE_MS, MAX_QUEUED_ANNOUNCEMENTS, PING_INTERVAL_MS, MAX_BUFFERED_BYTES, CLOSE_GRACE_MS, AUDIO_BYTES_PER_SEC, AUDIO_BURST_BYTES, MAX_UPSTREAM_BUFFERED_BYTES, MAX_CONNECTS, CONNECT_WINDOW_MS],
+    [16000, 120000, 10, 20000, 2 * 1024 * 1024, 2000, 32000, 64000, 1024 * 1024, 10, 60000],
+  );
+  assert.deepEqual([CLOSE.RATE_LIMITED, CLOSE.UPSTREAM_STALLED, CLOSE.SUPERSEDED, CLOSE.SLOW_CONSUMER, CLOSE.SESSION_FAILED, CLOSE.BAD_REQUEST], [4429, 4509, 4409, 4508, 4500, 4400]);
+});
+
+test('the defaults are what the constants say: ping interval, send backlog, grace delay and queue length', async (t) => {
+  const intervals = fakeIntervals();
+  const up = createWatchUpgrade({ bridge: spyBridge(), timers: intervals, log: () => {} });
+  const stub = stubSocket();
+  up.adopt(stub, {});
+  assert.equal(intervals.intervalMs, 20000);
+  stub.bufferedAmount = 2 * 1024 * 1024;
+  stub.send('x');
+  assert.deepEqual(stub.closes, [], 'exactly 2 MiB unsent is allowed');
+  stub.bufferedAmount += 1;
+  stub.send('x');
+  assert.equal(stub.closes[0][0], 4508);
+
+  const timers = fakeTimers();
+  const { gemini, app, connect } = await setup(t, { watch: { timers } });
+  const c1 = connect();
+  const r1 = await c1.ready();
+  const s0 = await gemini.session(0);
+  c1.ws.terminate();
+  await s0.closed;
+  assert.deepEqual(timers.delays, [120000], 'the grace period');
+  const a = (i) => ({ sessionId: 'cond-a', title: 'Alpha plan', text: `update ${i}` });
+  for (let i = 1; i <= 12; i++) app.deps.watch.announce(a(i));
+  const c2 = connect(resumeWith(r1.resumeToken));
+  await c2.ready();
+  const s1 = await gemini.session(1);
+  await waitFor(() => textMsgs(s1).length === 11, { what: 'the marker and ten updates' });
+  assert.equal(textMsgs(s1)[0], DROPPED_MARKER(2));
+  assert.equal(textMsgs(s1)[10], formatAnnouncement(a(12)));
+});
+
+test('the frame size limit is exactly 16 000 bytes', async (t) => {
+  const { gemini, connect } = await setup(t);
+  const c = connect();
+  await c.ready();
+  const s = await gemini.session(0);
+  const frame = pcm(16000, 4);
+  c.ws.send(frame);
+  const m = await s.next((x) => x.realtimeInput?.audio);
+  assert.equal(m.realtimeInput.audio.data, frame.toString('base64'));
+});
+
+test('inbound audio is held to real time; the excess is dropped, counted and never forwarded', async (t) => {
+  const { gemini, connect, clock } = await setup(t);
+  const c = connect();
+  await c.ready();
+  const s = await gemini.session(0);
+  const mark = logs.length;
+  sendAudioFrames(c, 5, 16000); // 80 000 B against a 64 000 B burst
+  await waitFor(() => logs.slice(mark).some((l) => l.includes('is being dropped')), { what: 'the first drop' });
+  assert.equal(audioMsgs(s).length, 4);
+  clock.t += 500; // 16 000 B of refill
+  c.ws.send(pcm(16000, 6));
+  await waitFor(() => audioMsgs(s).length === 5, { what: 'the refilled frame' });
+  assert.deepEqual(audioMsgs(s).map((m) => m.realtimeInput.audio.data), [1, 2, 3, 4, 6].map((i) => pcm(16000, i).toString('base64')), 'the fifth frame was dropped');
+  for (let i = 0; i < 20; i++) { clock.t += 100; c.ws.send(pcm(3200, 7)); } // the watch's own pace
+  await waitFor(() => audioMsgs(s).length === 25, { what: 'every frame at the real-time pace' });
+  c.ws.close(1000);
+  await c.closed;
+  await waitFor(() => logs.slice(mark).some((l) => l.includes('dropped 1 audio frame(s)')), { what: 'the drop count' });
+});
+
+test('a Gemini socket that stops reading detaches the watch with 4509, and it can resume', async (t) => {
+  const { gemini, connect, clock } = await setup(t, { watch: { maxUpstreamBuffered: 256 * 1024 } });
+  const c1 = connect();
+  const r1 = await c1.ready();
+  const s0 = await gemini.session(0);
+  resumptionUpdate(s0, 'h1');
+  await barrier(s0, c1);
+  s0.stopReading();
+  let sent = 0;
+  while (c1.ws.readyState === WebSocket.OPEN && sent < 6000) {
+    for (let i = 0; i < 20; i++) { clock.t += 1000; c1.ws.send(pcm(16000)); sent++; } // always within the rate
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.equal(await c1.closed, 4509, `closed after ${sent} frames`);
+  const c2 = connect(resumeWith(r1.resumeToken));
+  assert.equal((await c2.ready()).resumed, true);
+});
+
+test('connection attempts are rate limited, and a refused one leaves the live session alone', async (t) => {
+  const { connect, clock } = await setup(t);
+  let last;
+  for (let i = 0; i < 10; i++) { last = connect(); await last.ready(); }
+  const refused = connect();
+  assert.equal((await refused.nextJson('error')).code, 'RATE_LIMITED');
+  assert.equal(await refused.closed, 4429);
+  assert.equal(last.ws.readyState, WebSocket.OPEN, 'the live session was not superseded');
+  clock.t += 59999;
+  const still = connect();
+  assert.equal((await still.nextJson('error')).code, 'RATE_LIMITED', 'the window has not passed');
+  clock.t += 1;
+  assert.match((await connect().ready()).resumeToken, RESUME_TOKEN_RE);
+});
+
+test('a token stays valid until the next ready: a drop before ready spends nothing, and a second use supersedes the pending attempt', async (t) => {
+  const { gemini, connect, gate } = await setup(t);
+  const c1 = connect();
+  const r1 = await c1.ready();
+  const s0 = await gemini.session(0);
+  resumptionUpdate(s0, 'h1');
+  await barrier(s0, c1);
+  c1.ws.terminate();
+  await s0.closed;
+  gate.hold();
+  const c2 = connect(resumeWith(r1.resumeToken));
+  await c2.opened;
+  c2.ws.terminate(); // dropped after the upgrade, before ready
+  await c2.closed;
+  const c3 = connect(resumeWith(r1.resumeToken));
+  await c3.opened;
+  const c4 = connect(resumeWith(r1.resumeToken)); // a second use while c3 is pending
+  await c4.opened;
+  assert.equal(await c3.closed, 4409);
+  gate.release();
+  const r4 = await c4.ready();
+  assert.equal(r4.resumed, true, 'the same session continued');
+  assert.equal(c4.ws.readyState, WebSocket.OPEN);
+  assert.equal(c3.frames.some((f) => !f.binary && f.data.type === 'ready'), false, 'the superseded attempt never became ready');
+});
+
+test('an unexpected Gemini close with no handle is SESSION_LOST with the Live detail, then 4500', async (t) => {
+  const { gemini, connect } = await setup(t);
+  const c = connect();
+  await c.ready();
+  const s0 = await gemini.session(0);
+  s0.close(1011, 'boom');
+  assert.deepEqual(await c.nextJson('error'), { type: 'error', code: 'SESSION_LOST', message: 'Gemini closed the connection (1011: boom)' });
+  assert.equal(await c.closed, 4500);
+});
+
+test('an update made while reconnecting is spoken once Gemini is live again', async (t) => {
+  const { gemini, app, connect, gate } = await setup(t);
+  const c = connect();
+  await c.ready();
+  const s0 = await gemini.session(0);
+  resumptionUpdate(s0, 'h1');
+  await barrier(s0, c);
+  gate.hold();
+  s0.send({ goAway: {} });
+  assert.equal((await c.nextJson('state')).state, 'reconnecting');
+  const a = { sessionId: 'cond-a', title: 'Alpha plan', text: 'during the recycle' };
+  app.deps.watch.announce(a);
+  gate.release();
+  assert.equal((await c.nextJson('state')).state, 'live');
+  const s1 = await gemini.session(1);
+  await waitFor(() => textMsgs(s1).length === 1, { what: 'the queued update' });
+  assert.deepEqual(textMsgs(s1), [formatAnnouncement(a)]);
+});
+
+test('an update made while the first connect is still in flight is spoken after ready', async (t) => {
+  const { gemini, app, connect, gate } = await setup(t);
+  gate.hold();
+  const c = connect();
+  await c.opened;
+  const a = { sessionId: 'cond-a', title: 'Alpha plan', text: 'before ready' };
+  app.deps.watch.announce(a);
+  gate.release();
+  await c.ready();
+  const s0 = await gemini.session(0);
+  await waitFor(() => textMsgs(s0).length === 1, { what: 'the queued update' });
+  assert.deepEqual(textMsgs(s0), [formatAnnouncement(a)]);
+});
+
+test('a resume while the old socket is still open supersedes it: 4409, resumed, and its audio goes nowhere', async (t) => {
+  const { gemini, connect } = await setup(t);
+  const c1 = connect();
+  const r1 = await c1.ready();
+  const s0 = await gemini.session(0);
+  resumptionUpdate(s0, 'h1');
+  await barrier(s0, c1);
+  const c2 = connect(resumeWith(r1.resumeToken));
+  assert.equal((await c2.ready()).resumed, true);
+  assert.equal(await c1.closed, 4409);
+  const s1 = await gemini.session(1);
+  c1.ws.send(pcm(3200, 1)); // the superseded socket
+  c2.ws.send(pcm(3200, 2));
+  await s1.next((m) => m.realtimeInput?.audio);
+  assert.deepEqual(audioMsgs(s1).map((m) => m.realtimeInput.audio.data), [pcm(3200, 2).toString('base64')]);
+  assert.equal(audioMsgs(s0).length, 0);
+});
+
+test('a resume cancels the grace timer: firing timers afterwards leaves the session alive', async (t) => {
+  const timers = fakeTimers();
+  const { gemini, app, connect } = await setup(t, { watch: { timers } });
+  const c1 = connect();
+  const r1 = await c1.ready();
+  const s0 = await gemini.session(0);
+  c1.ws.terminate();
+  await s0.closed;
+  assert.equal(timers.pending(), 1);
+  const c2 = connect(resumeWith(r1.resumeToken));
+  await c2.ready();
+  assert.equal(timers.pending(), 0);
+  timers.fire();
+  assert.equal(c2.ws.readyState, WebSocket.OPEN);
+  const a = { sessionId: 'cond-a', title: 'Alpha plan', text: 'still here' };
+  app.deps.watch.announce(a);
+  const s1 = await gemini.session(1);
+  await waitFor(() => textMsgs(s1).length === 1, { what: 'the update' });
+  assert.deepEqual(textMsgs(s1), [formatAnnouncement(a)]);
+});
+
+test('a 4508 through the real bridge detaches the watch and the token resumes', async (t) => {
+  const { gemini, connect } = await setup(t, { watchUpgrade: { maxBufferedBytes: 64 * 1024 } });
+  const c1 = connect();
+  const r1 = await c1.ready();
+  const s0 = await gemini.session(0);
+  resumptionUpdate(s0, 'h1');
+  await barrier(s0, c1);
+  c1.ws._socket.pause(); // the watch stops reading
+  let detached = false;
+  s0.closed.then(() => { detached = true; });
+  const part = audioPart(pcm(15000));
+  for (let i = 0; i < 400 && !detached; i++) {
+    for (let j = 0; j < 25; j++) s0.send({ serverContent: { modelTurn: { parts: [part] } } });
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.ok(detached, 'the bridge dropped the slow watch and closed Gemini');
+  c1.ws.terminate();
+  const c2 = connect(resumeWith(r1.resumeToken));
+  assert.equal((await c2.ready()).resumed, true);
+});
+
+test('closeAll terminates a peer that never finishes closing, after a short grace', () => {
+  const timers = fakeIntervals();
+  const up = createWatchUpgrade({ bridge: spyBridge(), timers, log: () => {} });
+  const stuck = stubSocket(); // never answers the close frame
+  const polite = stubSocket({ closesOnClose: true });
+  up.adopt(stuck, {});
+  up.adopt(polite, {});
+  up.closeAll();
+  assert.deepEqual(stuck.closes, [[1001, 'going away']]);
+  assert.deepEqual(polite.closes, [[1001, 'going away']]);
+  assert.deepEqual(timers.timeouts.map((h) => h.ms), [2000]);
+  assert.equal(stuck.terminated, 0, 'not before the grace period');
+  timers.fireTimeouts();
+  assert.deepEqual([stuck.terminated, polite.terminated], [1, 0]);
+});
+
+test('a target that does not parse is refused 400 and the server keeps serving', async (t) => {
+  assert.deepEqual(parseWatchRequest({ url: '//', headers: {} }), { ok: false, status: 400 });
+  const { gemini, app } = await setup(t);
+  const { port } = new URL(app.url);
+  const status = await new Promise((resolve, reject) => {
+    const sock = net.connect(Number(port), '127.0.0.1', () => {
+      sock.write('GET // HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n');
+    });
+    let buf = '';
+    sock.on('data', (d) => { buf += d; });
+    sock.on('close', () => resolve(buf.split('\r\n')[0]));
+    sock.on('error', reject);
+  });
+  assert.equal(status, 'HTTP/1.1 400 Bad Request');
+  assert.equal((await req(`${app.url}/api/health`)).status, 200);
+  assert.equal(gemini.requests.length, 0);
+});
+
+test('every spelling of an Origin header is refused 403 before any mint', async (t) => {
+  const { gemini, connect } = await setup(t);
+  for (const headers of [{ Origin: 'null' }, { Origin: '' }, { origin: 'https://evil.example' }, { Origin: ['https://a.example', 'https://b.example'] }]) {
+    assert.equal(await connect({ headers }).refused, 403, JSON.stringify(headers));
+  }
+  assert.equal(gemini.requests.length, 0);
+});
+
+test('client pings are answered and a compression offer is declined', async (t) => {
+  const { connect } = await setup(t);
+  const c = connect({ perMessageDeflate: true });
+  await c.ready();
+  assert.equal(c.ws.extensions, '', 'no extension was negotiated');
+  const ponged = new Promise((resolve) => c.ws.once('pong', resolve));
+  c.ws.ping();
+  await ponged;
 });
 
 test('nothing sent to the watch or logged carries the key, the resume token or Authorization', () => {
