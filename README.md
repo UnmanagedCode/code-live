@@ -74,11 +74,11 @@ Shapes and error codes: [docs/protocol.md](docs/protocol.md).
 
 ## How auto-announce works
 
-1. The backend keeps a WebSocket to the host's `/ws` and listens for `turn_notification` and `instances` frames.
-2. For each announced conductor (one code-live has created, sent to, answered, approved or rejected), it reads the session's events over REST and takes the newest `turn_end` it hasn't handled. It assembles the turn's messages from those events (reading older pages when the turn began before the newest page) and publishes the text as an SSE `announce`, marked `truncated` with the `messageKeys` that read it whole when it exceeds `MAX_TEXT`. A turn that ended on a question or plan carries it in the text plus `ask`; a question or plan still pending behind later turns is announced once, on its own.
+1. The backend keeps a WebSocket to the host's `/ws` and listens for the host's bare `instances` hint, sent on every status change.
+2. On each hint it re-reads the instance list. For each announced conductor (one code-live has created, sent to, answered, approved or rejected) that has settled with a new finished-turn count, it reads the session's events over REST and takes the newest `turn_end` it hasn't handled. It assembles the turn's messages from those events (reading older pages when the turn began before the newest page) and publishes the text as an SSE `announce`, marked `truncated` with the `messageKeys` that read it whole when it exceeds `MAX_TEXT`. A turn that ended on a question or plan carries it in the text plus `ask`; a question or plan still pending behind later turns is announced once, on its own.
 3. The page adds it to the transcript and, while live, injects it as `realtimeInput.text` starting `CONDUCTOR UPDATE from "<title>" (session <id>):`. An update that ends on a question or plan has a final `AWAITING ANSWER` or `AWAITING PLAN APPROVAL` line that the system prompt keys on. Gemini speaks it without interrupting.
 
-The same reconcile runs when the host link reconnects and when the backend starts, so a missed turn is announced once. An `instances` frame also triggers it when an announced conductor shows an unanswered question or plan, because the host sends no `turn_notification` for a conductor waiting on a worker. Internals: [docs/architecture.md](docs/architecture.md).
+The same reconcile runs when the host link reconnects and when the backend starts, so a missed turn is announced once. A conductor waiting on a worker, a background job or its subagents is announced once it settles; a hint also triggers the reconcile when an announced conductor shows an unanswered question or plan. Internals: [docs/architecture.md](docs/architecture.md).
 
 ## Run and test
 
@@ -136,7 +136,7 @@ The backend exits with an error if `CONDUCTOR_PLUGIN_DATA_DIR` (absolute) or `CO
 - Every open Code Live tab injects each announcement into its own Gemini session, so two live tabs speak it twice.
 - Only **live** conductor sessions (those in `GET /api/instances`) are listed or addressable.
 - **A conductor is announced only after code-live acts on it, and stops only when it ends.** Listing or reading never starts announcing it, and there is no tool to stop announcing a live one. After an upgrade from a single-target `state.json`, nothing is announced until a conductor is acted on again.
-- A reconcile after downtime can announce a turn the host would have suppressed: a conductor pausing while it waits on a worker.
+- A reconcile on reconnect or startup announces the newest turn even while the conductor waits on a worker.
 - Gemini connections recycle about every 10 minutes. The client resumes with the latest handle (valid for 2 hours after a disconnect).
 - Ephemeral tokens are a `v1beta` preview feature of the Gemini API.
 - **`gemini-3.8-live-extended-thinking` tool calls are too slow to use, upstream.** The `toolCall` usually arrives, but only 3–150 s after the spoken filler (a `turnComplete` with `interactionStatus: IN_PROGRESS`), and sometimes not at all. Otherwise the turn ends IDLE, with the model saying a system error occurred, or rarely silent. The setup meets every tool rule on the [model page](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live-extended-thinking): every function is `NON_BLOCKING`, no `scheduling` is sent, and `thinkingLevel` is `low`.

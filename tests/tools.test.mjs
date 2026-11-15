@@ -111,7 +111,7 @@ test('send by id or case-insensitive title starts announcing that conductor once
   const cursor = app.deps.state.get().watched['cond-b'];
   assert.equal(cursor.lastHandledTurnSeq, 2, 'the turns it had finished are marked handled');
   // A second send to a watched conductor keeps its cursor, however it is named.
-  host.finishTurn('cond-b', 'new', { notify: false });
+  host.finishTurn('cond-b', 'new', { frames: false });
   await callTool(app, 'send_to_conductor', { text: 'again', session: 'BUILD THE BETA RELEASE PIPELINE AND REPORT BACK ON EVERYTHI…' });
   assert.deepEqual(app.deps.state.get().watched['cond-b'], cursor);
   const byTitle = await callTool(app, 'send_to_conductor', { text: 'x', session: 'alpha PLAN' });
@@ -531,7 +531,7 @@ test('read reports hasPlan and planPath for a plan turn', async (t) => {
 test('long prose lists truncated and reads back whole by its messageKey', async (t) => {
   const { host, app } = await setup(t);
   const prose = Array.from({ length: Math.ceil(PART_CHARS * 2.5 / 20) }, (_, i) => `line ${i} of the reply`).join('\n');
-  host.finishTurn('cond-a', prose, { notify: false });
+  host.finishTurn('cond-a', prose, { frames: false });
   const listing = await callTool(app, 'read_conductor_messages', { session: 'cond-a' });
   const [m] = listing.messages;
   assert.equal(m.truncated, true);
@@ -575,7 +575,7 @@ test('an auto-approved plan reads back whole', async (t) => {
 test('a body with no newlines reads back whole', async (t) => {
   const { host, app } = await setup(t);
   const prose = 'x'.repeat(PART_CHARS * 2 + 5);
-  host.finishTurn('cond-a', prose, { notify: false });
+  host.finishTurn('cond-a', prose, { frames: false });
   const [m] = (await callTool(app, 'read_conductor_messages', { session: 'cond-a' })).messages;
   const results = await readParts(app, m.messageKey);
   assert.equal(results.length, 3);
@@ -608,9 +608,9 @@ test('a sub-agent message is excluded from listings and from key reads', async (
 test('a message older than the ring is reached with nextBefore and read whole', async (t) => {
   const { host, app } = await setup(t);
   const old = Array.from({ length: 900 }, (_, i) => `archived line ${i}`).join('\n');
-  host.finishTurn('cond-a', old, { notify: false });
+  host.finishTurn('cond-a', old, { frames: false });
   for (let i = 0; i < 600; i++) host.addEvent('cond-a', { kind: 'tool_use', name: 'Bash' });
-  host.finishTurn('cond-a', 'the newest message', { notify: false });
+  host.finishTurn('cond-a', 'the newest message', { frames: false });
   host.archiveBelow('cond-a', 300);
   const latest = await callTool(app, 'read_conductor_messages', { session: 'cond-a' });
   assert.deepEqual(latest.messages.map((m) => m.text), ['the newest message']);
@@ -775,9 +775,9 @@ test('a default read that cannot reach the bonded plan on a replayed ring carrie
 // different message, are both MESSAGE_NOT_FOUND.
 test('an unknown key and a renumbered key are MESSAGE_NOT_FOUND', async (t) => {
   const { host, app } = await setup(t);
-  host.finishTurn('cond-a', 'first', { notify: false });
-  host.finishTurn('cond-a', 'second', { notify: false });
-  host.finishTurn('cond-a', 'third', { notify: false });
+  host.finishTurn('cond-a', 'first', { frames: false });
+  host.finishTurn('cond-a', 'second', { frames: false });
+  host.finishTurn('cond-a', 'third', { frames: false });
   const listed = await callTool(app, 'read_conductor_messages', { session: 'cond-a', count: 3 });
   const keys = listed.messages.map((m) => m.messageKey);
   assert.deepEqual(keys, ['1-m1', '6-m6', '11-m11']);
@@ -796,7 +796,7 @@ test('an unknown key and a renumbered key are MESSAGE_NOT_FOUND', async (t) => {
 // any host request.
 test('read refuses a part past the end and bad argument combinations', async (t) => {
   const { host, app } = await setup(t);
-  host.finishTurn('cond-a', 'short reply', { notify: false });
+  host.finishTurn('cond-a', 'short reply', { frames: false });
   const [m] = (await callTool(app, 'read_conductor_messages', { session: 'cond-a' })).messages;
   const past = await callTool(app, 'read_conductor_messages', { session: 'cond-a', messageKey: m.messageKey, part: 2 });
   assert.deepEqual([past.code, past.expected, past.got], ['NO_SUCH_PART', 1, 2]);

@@ -114,19 +114,6 @@ test('acks pair to prompts by reqId, in any order', async (t) => {
   await p1;
 });
 
-test('turn_notification frames are re-emitted', async (t) => {
-  const srv = await startWs();
-  const link = makeLink(srv.port);
-  t.after(async () => { link.stop(); await srv.close(); });
-  const seen = [];
-  link.on('turn_notification', (f) => seen.push(f));
-  link.start();
-  await waitFor(() => link.isOpen());
-  srv.send({ t: 'turn_notification', id: 'c1', project: '.conduct', isError: false });
-  await waitFor(() => seen.length === 1);
-  assert.equal(seen[0].id, 'c1');
-});
-
 test('instances frames are re-emitted; other frame types are still ignored', async (t) => {
   const srv = await startWs();
   const link = makeLink(srv.port);
@@ -138,6 +125,7 @@ test('instances frames are re-emitted; other frame types are still ignored', asy
   link.start();
   await waitFor(() => link.isOpen());
   srv.send({ t: 'status', id: 'c1' });
+  srv.send({ t: 'turn_notification', id: 'c1', project: '.conduct', isError: false });
   srv.send({ t: 'instances', instances: [{ id: 'c1' }] });
   srv.send({ t: 'instances' });
   await waitFor(() => instances.length === 2);

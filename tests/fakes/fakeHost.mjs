@@ -1,6 +1,7 @@
 // Fake code-conductor host: the REST routes code-live calls (the events route
 // pages like the host's: trailing, `before` and `after` windows), the /ws hub
-// (prompt → ack, turn_notification and instances broadcasts) and the bare
+// (prompt → ack and the bare `{t:"instances"}` hint the host broadcasts on every
+// status flip; a turn end shows only as a bumped `liveTurnEnds` on the row) and the bare
 // `POST /mcp` tools/call endpoint for the write tools, shaped as cc's MCP
 // server replies.
 import http from 'node:http';
@@ -166,22 +167,35 @@ export async function startFakeHost({ instances = [], events = {}, port = 0 } = 
     // Appends a finished turn (reply + turn_end) and returns the turn_end. The
     // reply is a message as the live host streams it: message_start, one
     // text_delta and text_end, and the reconciled assistant_message envelope,
-    // all under one msgId (`m<seq of its first event>`).
-    finishTurn(id, text, { notify = true } = {}) {
+    // all under one msgId (`m<seq of its first event>`). Like the host, it bumps
+    // the row's liveTurnEnds and lastResponseAt, sets status idle, applies the
+    // optional `row` patch (e.g. { awaitingWake: true } for a conductor waiting
+    // on a worker) and broadcasts the bare instances hint. `frames:false` sends
+    // no /ws frame (the hint was missed).
+    finishTurn(id, text, { frames = true, row: rowPatch = {} } = {}) {
       streamMessage(id, text);
       const end = addEvent(id, { kind: 'turn_end', isError: false, stopReason: 'end_turn' });
-      if (notify) this.broadcast({ t: 'turn_notification', id, project: '.conduct', isError: false, stopReason: 'end_turn', cost: 0.01 });
+      this.endTurn(id, rowPatch, frames);
       return end;
+    },
+    // The row and hint half of a turn end.
+    endTurn(id, rowPatch = {}, frames = true) {
+      const row = state.instances.find((i) => i.id === id);
+      row.status = 'idle';
+      row.liveTurnEnds = (row.liveTurnEnds ?? 0) + 1;
+      row.lastResponseAt = (row.lastResponseAt ?? 0) + 1;
+      Object.assign(row, rowPatch);
+      if (frames) this.broadcast({ t: 'instances' });
     },
     // Patches an instance row, e.g. { awaitingUser: 'question', awaitingUserSource: 'tool' }.
     setRow(id, patch) { Object.assign(state.instances.find((i) => i.id === id), patch); },
     // Appends a turn that ends on AskUserQuestion (`questions`) or ExitPlanMode
-    // (`plan`, `planPath`), sets the row's awaiting-user fields as the host
-    // does, and notifies. A suppressed turn (notify:false) sends only the
-    // `instances` frame, as the host does for a conductor waiting on a worker.
-    // `frames:false` sends no /ws frame at all. `autoApproved` marks the plan_request event as the host auto-approved it. `row` overrides the awaiting-user fields (e.g. null/'text' for an
-    // auto-approved plan or a prose-only ask).
-    finishAsk(id, { kind, questions, plan = null, planPath = null, autoApproved = false, inputPlan = true, prose = 'Before I continue:', notify = true, frames = true, row: rowPatch = { awaitingUser: kind, awaitingUserSource: 'tool' } }) {
+    // (`plan`, `planPath`) and ends the turn as finishTurn does, with the row's
+    // awaiting-user fields set as the host does. `frames:false` sends no /ws
+    // frame. `autoApproved` marks the plan_request event as the host
+    // auto-approved it. `row` overrides the awaiting-user fields (e.g. null/'text'
+    // for an auto-approved plan or a prose-only ask).
+    finishAsk(id, { kind, questions, plan = null, planPath = null, autoApproved = false, inputPlan = true, prose = 'Before I continue:', frames = true, row: rowPatch = { awaitingUser: kind, awaitingUserSource: 'tool' } }) {
       const msgId = streamMessage(id, prose);
       const toolUseId = `tu${++toolUses}`;
       const isPlan = kind !== 'question';
@@ -192,13 +206,7 @@ export async function startFakeHost({ instances = [], events = {}, port = 0 } = 
       if (isPlan) addEvent(id, { kind: 'plan_request', toolUseId, plan, planPath, ...(autoApproved ? { autoApproved: true } : {}) });
       else addEvent(id, { kind: 'user_question', toolUseId, questions });
       const end = addEvent(id, { kind: 'turn_end', isError: false, stopReason: 'end_turn' });
-      const row = state.instances.find((i) => i.id === id);
-      Object.assign(row, rowPatch);
-      row.lastResponseAt = (row.lastResponseAt ?? 0) + 1;
-      if (frames) {
-        if (notify) this.broadcast({ t: 'turn_notification', id, project: '.conduct', isError: false, stopReason: 'end_turn', cost: 0.01 });
-        this.broadcast({ t: 'instances', instances: state.instances });
-      }
+      this.endTurn(id, rowPatch, frames);
       return end;
     },
     // Serves the events of `id` below `seq` as the host serves them from disk:
