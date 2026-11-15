@@ -21,6 +21,8 @@ async function setup(t, { events = {}, watch = ['cond-a'], baseline = true } = {
     if (baseline) await app.deps.announcer.watch(id);
     else await app.deps.state.update({ watched: { ...app.deps.state.get().watched, [id]: { lastHandledTurnSeq: -1, lastHandledMsgId: null, lastHandledAskId: null } } });
   }
+  // A fresh SSE client gets no replay, so the pass `watch` queued finishes before it attaches.
+  await app.deps.announcer.reconcileRows();
   const sse = sseClient(`${app.url}/api/events`);
   await sse.ready;
   await sse.next('host');
@@ -37,13 +39,13 @@ async function drain(app, sse) {
   return sse.events.filter((e) => e.event === 'announce').map((e) => e.data);
 }
 
-test('a turn_notification for an announced conductor announces its last text reply', async (t) => {
+test('a turn end shown by the instances hint announces the last text reply', async (t) => {
   const { host, app, sse } = await setup(t);
   host.addEvent('cond-a', reply('thinking out loud'));
   host.addEvent('cond-a', { kind: 'assistant_message', message: { content: [{ type: 'text', text: 'Done: ' }, { type: 'tool_use', id: 't', name: 'x', input: {} }, { type: 'text', text: 'all green' }] } });
   host.addEvent('cond-a', { kind: 'assistant_message', message: { content: [{ type: 'tool_use', id: 'u', name: 'y', input: {} }] } });
   const end = host.addEvent('cond-a', { kind: 'turn_end', isError: false });
-  host.broadcast({ t: 'turn_notification', id: 'cond-a', project: '.conduct', isError: false });
+  host.endTurn('cond-a');
   const ev = await sse.next('announce');
   assert.deepEqual(ev.data, { sessionId: 'cond-a', title: 'Alpha plan', text: 'Done: all green', turnSeq: end._seq, isError: false, ask: null });
   assert.match(ev.id, /^[0-9a-f]+-\d+$/);
@@ -54,8 +56,8 @@ test('conductors never acted on, and duplicate notifications, are not announced'
   const { host, app, sse } = await setup(t);
   host.finishTurn('cond-b', 'never acted on');
   host.finishTurn('cond-a', 'the announced one');
-  host.broadcast({ t: 'turn_notification', id: 'cond-a' });
-  host.broadcast({ t: 'turn_notification', id: 'cond-a' });
+  host.broadcast({ t: 'instances' });
+  host.broadcast({ t: 'instances' });
   await waitFor(() => host.requests.filter((q) => q.url.startsWith('/api/instances/cond-a/events')).length >= 3);
   const announced = await drain(app, sse);
   assert.deepEqual(announced.map((a) => a.text), ['the announced one']);
@@ -65,7 +67,7 @@ test('the first send to a conductor baselines it: its earlier turns stay silent'
   const { host, app, sse } = await setup(t, { events: { 'cond-b': [reply('old news'), { kind: 'turn_end' }] } });
   const r = await callTool(app, 'send_to_conductor', { session: 'cond-b', text: 'go' });
   assert.equal(r.ok, true);
-  host.broadcast({ t: 'turn_notification', id: 'cond-b' });
+  host.broadcast({ t: 'instances' });
   assert.deepEqual(await drain(app, sse), []);
   host.finishTurn('cond-b', 'fresh news');
   const ev = await sse.next('announce');
@@ -99,10 +101,10 @@ test('a turn missed while the host link was down is announced once on reconnect'
   const { host, app, sse } = await setup(t);
   const reopened = new Promise((r) => app.deps.link.once('open', r));
   host.dropConnections();
-  host.finishTurn('cond-a', 'finished while you were away', { notify: false });
+  host.finishTurn('cond-a', 'finished while you were away', { frames: false });
   await reopened;
   assert.equal((await sse.next('announce')).data.text, 'finished while you were away');
-  host.broadcast({ t: 'turn_notification', id: 'cond-a' });
+  host.broadcast({ t: 'instances' });
   assert.equal((await drain(app, sse)).length, 1);
   const hostStates = sse.events.filter((e) => e.event === 'host').map((e) => e.data.connected);
   assert.deepEqual(hostStates.slice(-2), [false, true]);
@@ -119,7 +121,7 @@ test('a turn finished while the backend was down is announced at startup', async
   sse1.close();
   await first.stop({ keepRoot: true });
 
-  host.finishTurn('cond-a', 'done during the restart', { notify: false });
+  host.finishTurn('cond-a', 'done during the restart', { frames: false });
   const second = await startApp({ host, root: first.root });
   t.after(async () => { await second.stop(); await host.close(); });
   // The page's EventSource reconnects with the previous process's id and
@@ -149,7 +151,7 @@ test('?lastEventId= replays like the Last-Event-ID header, and the header wins w
   sse1.close();
   await first.stop({ keepRoot: true });
 
-  host.finishTurn('cond-a', 'during the restart', { notify: false });
+  host.finishTurn('cond-a', 'during the restart', { frames: false });
   const second = await startApp({ host, root: first.root });
   t.after(async () => { await second.stop(); await host.close(); });
   const viaQuery = sseClient(`${second.url}/api/events?lastEventId=${encodeURIComponent(oldBootId)}`);
@@ -191,7 +193,7 @@ test('Last-Event-ID replays only what was missed; a fresh page gets none', async
 test('a vanished conductor is pruned from the announced set by an instances frame', async (t) => {
   const { host, app, sse } = await setup(t);
   host.state.instances.splice(host.state.instances.findIndex((i) => i.id === 'cond-a'), 1);
-  host.broadcast({ t: 'instances', instances: host.state.instances });
+  host.broadcast({ t: 'instances' });
   await waitFor(() => cursor(app) === undefined, { what: 'the vanished conductor to be pruned' });
   assert.deepEqual(app.deps.state.get().watched, {});
   assert.deepEqual(await drain(app, sse), []);
@@ -200,7 +202,7 @@ test('a vanished conductor is pruned from the announced set by an instances fram
 test('a turn with no text reply is announced as such', async (t) => {
   const { host, sse } = await setup(t);
   host.addEvent('cond-a', { kind: 'turn_end', isError: true });
-  host.broadcast({ t: 'turn_notification', id: 'cond-a' });
+  host.endTurn('cond-a');
   const ev = await sse.next('announce');
   assert.equal(ev.data.text, '(turn finished with no text reply)');
   assert.equal(ev.data.isError, true);
@@ -235,6 +237,10 @@ const QUESTIONS = [
   { question: 'Which checks?', header: 'Checks', multiSelect: true, options: [{ label: 'Lint', description: 'style' }, { label: 'Test', description: 'unit' }] },
 ];
 const announces = (sse) => sse.events.filter((e) => e.event === 'announce').map((e) => e.data);
+// The pass that `watch` queues reads the host on its own schedule. A test that counts host reads
+// waits for it first, so the count is of the pass under test.
+const afterWatchPass = (app) => app.deps.announcer.reconcileRows();
+const heldAsk = (kind) => ({ awaitingUser: kind, awaitingUserSource: 'tool', awaitingWake: true });
 // Waits until everything published so far has been received.
 async function settle(app, sse) {
   app.deps.sse.publish('marker', {});
@@ -313,7 +319,7 @@ test('a cut plan that sits only on its plan_request is announced with truncated'
 test('a cut pending plan behind a later turn is announced with truncated', async (t) => {
   const { host, sse } = await setup(t);
   askThenLaterTurn(host, { kind: 'plan', plan: BIG_PLAN, planPath: '/plans/big.md', prose: 'Plan below.' });
-  host.broadcast({ t: 'instances', instances: host.state.instances });
+  host.broadcast({ t: 'instances' });
   const ev = (await sse.next('announce')).data;
   assert.equal(ev.ask.kind, 'plan');
   assert.equal(ev.truncated, true);
@@ -346,7 +352,7 @@ test('a cut turn window with no whole message is announced truncated with no mes
   host.addEvent('cond-a', { kind: 'message_start', msgId: 'big' });
   for (let i = 0; i < 4500; i++) host.addEvent('cond-a', { kind: 'text_delta', msgId: 'big', blockIdx: 0, text: 'word ' });
   host.addEvent('cond-a', { kind: 'turn_end', isError: false });
-  host.broadcast({ t: 'turn_notification', id: 'cond-a', project: '.conduct', isError: false });
+  host.endTurn('cond-a');
   const ev = (await sse.next('announce')).data;
   assert.equal(ev.text, '(turn finished with no text reply)');
   assert.equal(ev.truncated, true);
@@ -359,9 +365,9 @@ test('a pending plan on a ring without message_start is announced with its plan,
   const { host, sse } = await setup(t);
   host.finishTurn('cond-a', 'earlier turn');
   await sse.next('announce');
-  host.finishAsk('cond-a', { kind: 'plan', plan: 'Step 1', prose: 'Plan message.', notify: false, frames: false });
+  host.finishAsk('cond-a', { kind: 'plan', plan: 'Step 1', prose: 'Plan message.', frames: false });
   host.resetRing('cond-a', { drop: (ev) => ev.kind === 'message_start' });
-  host.broadcast({ t: 'instances', instances: host.state.instances });
+  host.broadcast({ t: 'instances' });
   const whole = (await sse.next('announce')).data;
   assert.equal(whole.text, 'Plan message.\n--- plan ---\nStep 1');
   assert.equal('truncated' in whole, false);
@@ -373,9 +379,9 @@ test('a pending plan on a ring without message_start is announced with its plan,
 test('a pending plan whose turn window is cut on a replayed ring is announced with its plan and marked cut', async (t) => {
   const { host, sse } = await setup(t);
   for (let i = 0; i < 5000; i++) host.addEvent('cond-a', { kind: 'tool_use', name: 'Bash', input: {} });
-  host.finishAsk('cond-a', { kind: 'plan', plan: 'Step 2', prose: 'Second plan.', notify: false, frames: false });
+  host.finishAsk('cond-a', { kind: 'plan', plan: 'Step 2', prose: 'Second plan.', frames: false });
   host.resetRing('cond-a', { drop: (ev) => ev.kind === 'message_start' });
-  host.broadcast({ t: 'instances', instances: host.state.instances });
+  host.broadcast({ t: 'instances' });
   const cut = (await sse.next('announce')).data;
   assert.equal(cut.ask.kind, 'plan');
   assert.ok(cut.text.endsWith('--- plan ---\nStep 2'), cut.text);
@@ -423,37 +429,24 @@ test('no ask is reported when the row shows no unanswered tool ask (auto-approve
 
 test('a suppressed question turn is announced once, triggered by the instances frame alone', async (t) => {
   const { host, app, sse } = await setup(t);
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, notify: false });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS });
   const ev = await sse.next('announce');
   assert.deepEqual(ev.data.ask, { kind: 'question', count: 2 });
-  // More instances frames and a late turn_notification change nothing.
-  for (let i = 0; i < 3; i++) host.broadcast({ t: 'instances', instances: host.state.instances });
-  await app.deps.announcer.reconcileAsk();
-  host.broadcast({ t: 'turn_notification', id: 'cond-a' });
+  // More instances frames change nothing.
+  for (let i = 0; i < 3; i++) host.broadcast({ t: 'instances' });
+  await app.deps.announcer.reconcileRows();
+  host.broadcast({ t: 'instances' });
   await drain(app, sse);
   assert.equal(announces(sse).length, 1);
-});
-
-test('a suppressed turn without an ask stays silent on instances frames', async (t) => {
-  const { host, app, sse } = await setup(t);
-  host.requests.length = 0;
-  host.finishTurn('cond-a', 'paused while waiting on a worker', { notify: false });
-  host.broadcast({ t: 'instances', instances: host.state.instances });
-  await app.deps.announcer.reconcileAsk();
-  await settle(app, sse);
-  assert.deepEqual(announces(sse), []);
-  assert.equal(host.mcpCalls.length, 0, 'nothing was read');
-  assert.equal(host.requests.filter((q) => q.url.startsWith('/api/instances/cond-a/events')).length, 0);
-  assert.equal(cursor(app).lastHandledTurnSeq, -1, 'state untouched');
 });
 
 // Invariant: a burst of instances frames announces the ask once and never calls /mcp.
 test('a burst of instances frames announces once and makes no /mcp call', async (t) => {
   const { host, app, sse } = await setup(t);
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, notify: false });
-  for (let i = 0; i < 6; i++) host.broadcast({ t: 'instances', instances: host.state.instances });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS });
+  for (let i = 0; i < 6; i++) host.broadcast({ t: 'instances' });
   await sse.next('announce');
-  await app.deps.announcer.reconcileAsk();
+  await app.deps.announcer.reconcileRows();
   await settle(app, sse);
   assert.equal(host.mcpCalls.length, 0);
   assert.equal(announces(sse).length, 1);
@@ -464,7 +457,7 @@ test('a notified ask turn is announced once even though an instances frame arriv
   const { host, app, sse } = await setup(t);
   host.finishAsk('cond-a', { kind: 'plan', plan: 'p', planPath: '/p.md' });
   await sse.next('announce');
-  await app.deps.announcer.reconcileAsk();
+  await app.deps.announcer.reconcileRows();
   await settle(app, sse);
   assert.equal(announces(sse).length, 1);
   assert.equal(host.mcpCalls.length, 0);
@@ -476,12 +469,12 @@ test('an ask whose turn has not ended is not announced early, then is once the t
   host.setRow('cond-a', { awaitingUser: 'question', awaitingUserSource: 'tool', lastResponseAt: 5 });
   host.addEvent('cond-a', { kind: 'assistant_message', msgId: 'early', message: { content: [{ type: 'text', text: 'asking' }] } });
   host.addEvent('cond-a', { kind: 'user_question', toolUseId: 't', questions: QUESTIONS });
-  host.broadcast({ t: 'instances', instances: host.state.instances });
-  await app.deps.announcer.reconcileAsk();
+  host.broadcast({ t: 'instances' });
+  await app.deps.announcer.reconcileRows();
   await settle(app, sse);
   assert.deepEqual(announces(sse), []);
   host.addEvent('cond-a', { kind: 'turn_end', isError: false });
-  host.broadcast({ t: 'instances', instances: host.state.instances });
+  host.broadcast({ t: 'instances' });
   const ev = await sse.next('announce');
   assert.deepEqual(ev.data.ask, { kind: 'question', count: 2 });
 });
@@ -499,9 +492,9 @@ test('a host ring reset replays nothing, and the next turn is announced', async 
   const { host, app, sse } = await setup(t);
   const filler = () => { for (let i = 0; i < 5; i++) host.addEvent('cond-a', { kind: 'tool_use', name: 'Bash' }); };
   filler();
-  host.finishTurn('cond-a', 'turn one', { notify: false });
+  host.finishTurn('cond-a', 'turn one', { frames: false });
   filler();
-  const second = host.finishTurn('cond-a', 'turn two', { notify: false });
+  const second = host.finishTurn('cond-a', 'turn two', { frames: false });
   await app.deps.announcer.reconcile();
   await settle(app, sse);
   assert.deepEqual(announces(sse).map((a) => a.text), ['turn two']);
@@ -520,7 +513,7 @@ test('a host ring reset replays nothing, and the next turn is announced', async 
 
 test('a replayed turn is silent even when its new _seq is higher than the handled one', async (t) => {
   const { host, app, sse } = await setup(t);
-  host.finishTurn('cond-a', 'already heard', { notify: false });
+  host.finishTurn('cond-a', 'already heard', { frames: false });
   await app.deps.announcer.reconcile();
   const heard = cursor(app);
   // Replay under shifted numbering: two extra events up front.
@@ -537,7 +530,7 @@ test('a turn that said nothing is announced even after an announced turn', async
   host.finishTurn('cond-a', 'talked');
   await sse.next('announce');
   host.addEvent('cond-a', { kind: 'turn_end', isError: true });
-  host.broadcast({ t: 'turn_notification', id: 'cond-a' });
+  host.endTurn('cond-a');
   const ev = await sse.next('announce', (d) => d.isError);
   assert.equal(ev.data.turnSeq, 6);
 });
@@ -554,9 +547,10 @@ test('a long reply keeps the questions whole and cuts the prose before them', as
 test('watching a conductor records the msgId of its last finished turn; watching again keeps the cursor', async (t) => {
   const { host, app } = await setup(t, { events: { 'cond-b': [{ kind: 'assistant_message', msgId: 'old-msg', message: { content: [{ type: 'text', text: 'old' }] } }, { kind: 'turn_end' }] } });
   await app.deps.announcer.watch('cond-b');
+  await app.deps.announcer.reconcileRows(); // the pass the watch queued
   assert.equal(cursor(app, 'cond-b').lastHandledMsgId, 'old-msg');
   assert.equal(cursor(app).lastHandledMsgId, null);
-  host.finishTurn('cond-b', 'newer', { notify: false });
+  host.finishTurn('cond-b', 'newer', { frames: false });
   await app.deps.announcer.watch('cond-b');
   assert.equal(cursor(app, 'cond-b').lastHandledMsgId, 'old-msg', 'a second watch does not re-baseline');
   assert.equal(host.mcpCalls.length, 0);
@@ -566,18 +560,19 @@ test('watching a conductor records the msgId of its last finished turn; watching
 
 const eventReads = (host) => host.requests.filter((q) => q.method === 'GET' && q.url.startsWith('/api/instances/cond-a/events')).length;
 const listReads = (host) => host.requests.filter((q) => q.method === 'GET' && q.url === '/api/instances').length;
-// A conductor that ended on an ask the host did not notify about, then ran a
-// later turn (a wake from a worker): the row still shows the unanswered ask.
+// A conductor that ended on an ask while waiting on a worker, then ran a later
+// turn (a wake from the worker): the row still shows the unanswered ask and the
+// conductor has not settled.
 function askThenLaterTurn(host, ask, later = 'worker finished, carrying on') {
-  const askEnd = host.finishAsk('cond-a', { ...ask, notify: false, frames: false });
-  const laterEnd = host.finishTurn('cond-a', later, { notify: false });
+  const askEnd = host.finishAsk('cond-a', { ...ask, frames: false, row: { awaitingUser: ask.kind, awaitingUserSource: 'tool', awaitingWake: true } });
+  const laterEnd = host.finishTurn('cond-a', later, { frames: false, row: { awaitingWake: true } });
   return { askEnd, laterEnd };
 }
 
 test('a pending question is announced by an instances frame even though a later turn exists', async (t) => {
   const { host, app, sse } = await setup(t);
   const { askEnd } = askThenLaterTurn(host, { kind: 'question', questions: QUESTIONS, prose: 'Two quick things.' });
-  host.broadcast({ t: 'instances', instances: host.state.instances });
+  host.broadcast({ t: 'instances' });
   const ev = await sse.next('announce');
   assert.equal(ev.data.turnSeq, askEnd._seq, 'the ask\'s own turn, not the later one');
   assert.deepEqual(ev.data.ask, { kind: 'question', count: 2 });
@@ -598,9 +593,9 @@ test('the plain path announces the pending ask first, then the later turn, each 
   assert.equal(got[1].text, 'worker finished, carrying on');
   assert.equal(cursor(app).lastHandledTurnSeq, laterEnd._seq);
   // Duplicate triggers of every kind add nothing.
-  host.broadcast({ t: 'instances', instances: host.state.instances });
-  host.broadcast({ t: 'turn_notification', id: 'cond-a' });
-  await app.deps.announcer.reconcileAsk();
+  host.broadcast({ t: 'instances' });
+  host.broadcast({ t: 'instances' });
+  await app.deps.announcer.reconcileRows();
   await drain(app, sse);
   assert.equal(announces(sse).length, 2);
 });
@@ -614,8 +609,8 @@ test('a pending ask is not announced again after the host renumbers its ring', a
   assert.equal(announces(sse).length, 2);
   host.resetRing('cond-a', { drop: (ev) => ev.kind === 'tool_use' });
   await app.deps.announcer.reconcile();
-  host.broadcast({ t: 'instances', instances: host.state.instances });
-  await app.deps.announcer.reconcileAsk();
+  host.broadcast({ t: 'instances' });
+  await app.deps.announcer.reconcileRows();
   await settle(app, sse);
   assert.equal(announces(sse).length, 2, 'the tool_use id keys the ask, so a new _seq does not re-announce it');
 });
@@ -623,7 +618,7 @@ test('a pending ask is not announced again after the host renumbers its ring', a
 test('a pending plan behind a later turn is announced from its plan_request event', async (t) => {
   const { host, app, sse } = await setup(t);
   const { askEnd } = askThenLaterTurn(host, { kind: 'plan', plan: 'Step 1: do it', planPath: '/plans/x.md', prose: 'Plan below.' });
-  host.broadcast({ t: 'instances', instances: host.state.instances });
+  host.broadcast({ t: 'instances' });
   const ev = await sse.next('announce');
   assert.equal(ev.data.turnSeq, askEnd._seq);
   assert.deepEqual(ev.data.ask, { kind: 'plan', planPath: '/plans/x.md' });
@@ -634,9 +629,9 @@ test('a pending plan behind a later turn is announced from its plan_request even
 
 test('a second ask after the first was announced is announced too', async (t) => {
   const { host, app, sse } = await setup(t);
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'first', notify: false });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'first' });
   await sse.next('announce', (d) => d.text.startsWith('first'));
-  host.finishAsk('cond-a', { kind: 'question', questions: [QUESTIONS[0]], prose: 'second', notify: false });
+  host.finishAsk('cond-a', { kind: 'question', questions: [QUESTIONS[0]], prose: 'second' });
   const second = await sse.next('announce', (d) => d.text.startsWith('second'));
   assert.deepEqual(second.data.ask, { kind: 'question', count: 1 });
   await settle(app, sse);
@@ -645,8 +640,8 @@ test('a second ask after the first was announced is announced too', async (t) =>
 
 test('the first send to a conductor already blocked on an ask announces that ask once, but not its old turns', async (t) => {
   const { host, app, sse } = await setup(t);
-  host.finishTurn('cond-b', 'old news', { notify: false });
-  const askEnd = host.finishAsk('cond-b', { kind: 'question', questions: QUESTIONS, prose: 'Blocked on you.', notify: false, frames: false });
+  host.finishTurn('cond-b', 'old news', { frames: false });
+  const askEnd = host.finishAsk('cond-b', { kind: 'question', questions: QUESTIONS, prose: 'Blocked on you.', frames: false });
   await callTool(app, 'send_to_conductor', { session: 'cond-b', text: 'status?' });
   const ev = await sse.next('announce');
   assert.equal(ev.data.sessionId, 'cond-b');
@@ -655,7 +650,7 @@ test('the first send to a conductor already blocked on an ask announces that ask
   assert.match(ev.data.text, /^Blocked on you\.\n--- questions ---/);
   // Sending again and every further trigger add nothing.
   await callTool(app, 'send_to_conductor', { session: 'cond-b', text: 'again' });
-  await app.deps.announcer.reconcileAsk();
+  await app.deps.announcer.reconcileRows();
   await app.deps.announcer.reconcile();
   await settle(app, sse);
   const all = announces(sse);
@@ -665,20 +660,21 @@ test('the first send to a conductor already blocked on an ask announces that ask
 
 test('an ask answered before a conductor is first acted on is not announced', async (t) => {
   const { host, app, sse } = await setup(t);
-  host.finishAsk('cond-b', { kind: 'question', questions: QUESTIONS, notify: false, frames: false });
+  host.finishAsk('cond-b', { kind: 'question', questions: QUESTIONS, frames: false });
   host.setRow('cond-b', { awaitingUser: null, awaitingUserSource: null });
   await app.deps.announcer.watch('cond-b');
-  await app.deps.announcer.reconcileAsk();
+  await app.deps.announcer.reconcileRows();
   await settle(app, sse);
   assert.deepEqual(announces(sse), []);
 });
 
 test('asks pending on two announced conductors are both announced from one instances frame', async (t) => {
   const { host, app, sse } = await setup(t, { watch: ['cond-a', 'cond-b'] });
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'A asks.', notify: false, frames: false });
-  host.finishAsk('cond-b', { kind: 'plan', plan: 'Step 1', planPath: '/plans/b.md', prose: 'B plans.', notify: false, frames: false });
+  await afterWatchPass(app);
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'A asks.', frames: false, row: heldAsk('question') });
+  host.finishAsk('cond-b', { kind: 'plan', plan: 'Step 1', planPath: '/plans/b.md', prose: 'B plans.', frames: false, row: heldAsk('plan') });
   host.requests.length = 0;
-  host.broadcast({ t: 'instances', instances: host.state.instances });
+  host.broadcast({ t: 'instances' });
   await sse.next('announce', (d) => d.sessionId === 'cond-a');
   await sse.next('announce', (d) => d.sessionId === 'cond-b');
   await settle(app, sse);
@@ -714,14 +710,14 @@ test('parallel first sends to two conductors announce both replies', async (t) =
 
 test('answering a conductor not yet announced starts announcing it without re-announcing the answered question', async (t) => {
   const { host, app, sse } = await setup(t);
-  host.finishAsk('cond-b', { kind: 'question', questions: QUESTIONS, prose: 'Blocked.', notify: false, frames: false });
+  host.finishAsk('cond-b', { kind: 'question', questions: QUESTIONS, prose: 'Blocked.', frames: false });
   host.setMcp('answer_question', (args) => mcpOk({ sessionId: args.sessionId, mode: 'plan', sentText: 't' }));
   // The row still shows the ask while the answer is delivered.
   const r = await callTool(app, 'answer_conductor_question', { session: 'cond-b', answers: [{ choices: ['1'] }, { choices: ['1'] }] });
   assert.equal(r.ok, true);
   assert.ok(cursor(app, 'cond-b'), 'the answered conductor is now announced');
-  host.broadcast({ t: 'instances', instances: host.state.instances });
-  await app.deps.announcer.reconcileAsk();
+  host.broadcast({ t: 'instances' });
+  await app.deps.announcer.reconcileRows();
   await settle(app, sse);
   assert.deepEqual(announces(sse), [], 'the answered question is not announced');
   host.setRow('cond-b', { awaitingUser: null, awaitingUserSource: null });
@@ -734,12 +730,12 @@ test('answering an already-announced conductor marks its unreconciled ask handle
   const { host, app, sse } = await setup(t);
   await app.deps.announcer.reconcile(); // flushes the ask reconcile that watching queued
   // The ask lands with no /ws frame, so nothing has reconciled it when the answer goes out.
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'Blocked.', notify: false, frames: false });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'Blocked.', frames: false, row: { awaitingUser: 'question', awaitingUserSource: 'tool', awaitingWake: true } });
   host.setMcp('answer_question', (args) => mcpOk({ sessionId: args.sessionId, mode: 'plan', sentText: 't' }));
   const r = await callTool(app, 'answer_conductor_question', { session: 'cond-a', answers: [{ choices: ['1'] }, { choices: ['1'] }] });
   assert.equal(r.ok, true);
-  host.broadcast({ t: 'instances', instances: host.state.instances });
-  await app.deps.announcer.reconcileAsk();
+  host.broadcast({ t: 'instances' });
+  await app.deps.announcer.reconcileRows();
   await settle(app, sse);
   assert.deepEqual(announces(sse), [], 'the row still shows the answered question; it is not announced');
 });
@@ -755,8 +751,8 @@ test('a failed host write puts the ask back: the question or plan is announced a
     assert.deepEqual([r.ok, r.code], [false, 'HOST_MCP_ERROR'], name);
   };
   // An already-announced conductor and one first acted on by the failing call.
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'A asks.', notify: false, frames: false });
-  host.finishAsk('cond-b', { kind: 'plan', plan: 'Step 1', planPath: '/plans/b.md', prose: 'B plans.', notify: false, frames: false });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'A asks.', frames: false });
+  host.finishAsk('cond-b', { kind: 'plan', plan: 'Step 1', planPath: '/plans/b.md', prose: 'B plans.', frames: false });
   await failed('answer_conductor_question', { answers: [{ choices: ['1'] }, { choices: ['1'] }] }, 'cond-a');
   const a = await sse.next('announce', (d) => d.sessionId === 'cond-a');
   assert.deepEqual(a.data.ask, { kind: 'question', count: 2 });
@@ -773,15 +769,15 @@ test('an undo leaves a newer ask announced while the write was in flight handled
   const { host, app, sse } = await setup(t);
   t.mock.method(console, 'error', () => {});
   await app.deps.announcer.reconcile(); // flushes the ask reconcile that watching queued
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'First.', notify: false, frames: false });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'First.', frames: false });
   let release;
   const held = new Promise((r) => { release = r; });
   host.setMcp('answer_question', async () => { await held; return mcpThrown('kaboom'); });
   const failing = callTool(app, 'answer_conductor_question', { session: 'cond-a', answers: [{ choices: ['1'] }, { choices: ['1'] }] });
   await waitFor(() => host.mcpCalls.some((c) => c.name === 'answer_question'), { what: 'the answer write to start' });
   // While the write is in flight a newer question lands and is announced.
-  host.finishAsk('cond-a', { kind: 'question', questions: [QUESTIONS[0]], prose: 'Third.', notify: false, frames: false });
-  await app.deps.announcer.reconcileAsk();
+  host.finishAsk('cond-a', { kind: 'question', questions: [QUESTIONS[0]], prose: 'Third.', frames: false });
+  await app.deps.announcer.reconcileRows();
   await sse.next('announce', (d) => d.text.startsWith('Third.'));
   release();
   assert.equal((await failing).code, 'HOST_MCP_ERROR');
@@ -795,7 +791,7 @@ test('an undo leaves a newer ask announced while the write was in flight handled
 test('a conductor whose events route 404s while still listed is pruned from the announced set', async (t) => {
   const { host, app, sse } = await setup(t, { watch: ['cond-a', 'cond-b'] });
   host.state.eventsGone.add('cond-a');
-  host.broadcast({ t: 'turn_notification', id: 'cond-a' });
+  host.endTurn('cond-a');
   await waitFor(() => cursor(app, 'cond-a') === undefined, { what: 'the 404ing conductor to be pruned' });
   assert.ok(host.state.instances.some((i) => i.id === 'cond-a'), 'its row is still listed');
   assert.deepEqual(Object.keys(app.deps.state.get().watched), ['cond-b'], 'other conductors are kept');
@@ -831,7 +827,7 @@ test('a sub-agent message between the question and turn_end does not change the 
   host.addEvent('cond-a', { kind: 'assistant_message', msgId: 'sub-1', parentToolUseId: 'toolu_task', message: { content: [{ type: 'text', text: 'sub-agent chatter' }] } });
   const end = host.addEvent('cond-a', { kind: 'turn_end', isError: false });
   host.setRow('cond-a', { awaitingUser: 'question', awaitingUserSource: 'tool', lastResponseAt: 9 });
-  host.broadcast({ t: 'turn_notification', id: 'cond-a' });
+  host.broadcast({ t: 'instances' });
   const ev = await sse.next('announce');
   assert.equal(ev.data.turnSeq, end._seq);
   assert.doesNotMatch(ev.data.text, /sub-agent chatter/);
@@ -842,7 +838,7 @@ test('a sub-agent message between the question and turn_end does not change the 
 
 test('a sub-agent turn_end is not a turn of the conductor', async (t) => {
   const { host, app, sse } = await setup(t);
-  host.finishTurn('cond-a', 'real turn', { notify: false });
+  host.finishTurn('cond-a', 'real turn', { frames: false });
   await app.deps.announcer.reconcile();
   const handled = cursor(app);
   host.addEvent('cond-a', { kind: 'turn_end', parentToolUseId: 'toolu_task', isError: false });
@@ -856,14 +852,15 @@ test('a sub-agent turn_end is not a turn of the conductor', async (t) => {
 
 test('an unchanged ask state costs one events read, however many instances frames follow', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   host.requests.length = 0;
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, notify: false });
-  for (let i = 0; i < 6; i++) host.broadcast({ t: 'instances', instances: host.state.instances });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, row: heldAsk('question') });
+  for (let i = 0; i < 6; i++) host.broadcast({ t: 'instances' });
   await sse.next('announce');
-  await app.deps.announcer.reconcileAsk();
+  await app.deps.announcer.reconcileRows();
   assert.equal(eventReads(host), 1);
   const lists = listReads(host);
-  for (let i = 0; i < 5; i++) await app.deps.announcer.reconcileAsk();
+  for (let i = 0; i < 5; i++) await app.deps.announcer.reconcileRows();
   assert.equal(eventReads(host), 1, 'later frames read only the instance list');
   assert.equal(listReads(host), lists + 5);
   assert.equal(announces(sse).length, 1);
@@ -871,14 +868,15 @@ test('an unchanged ask state costs one events read, however many instances frame
 
 test('a row ask with no matching event settles after one probe; a new ask state probes again', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   host.requests.length = 0;
   // The row claims an ask, but the events window holds no such event.
   host.setRow('cond-a', { awaitingUser: 'plan', awaitingUserSource: 'tool', lastResponseAt: 50 });
-  for (let i = 0; i < 4; i++) await app.deps.announcer.reconcileAsk();
+  for (let i = 0; i < 4; i++) await app.deps.announcer.reconcileRows();
   assert.equal(eventReads(host), 1);
   // A different ask state is probed, and a real ask is then announced.
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, notify: false, frames: false });
-  await app.deps.announcer.reconcileAsk();
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, frames: false });
+  await app.deps.announcer.reconcileRows();
   assert.equal(eventReads(host), 2);
   await settle(app, sse);
   assert.equal(announces(sse).length, 1);
@@ -939,17 +937,17 @@ test('a reconcile that throws is logged by every trigger, never left unhandled',
   const logged = t.mock.method(console, 'error', () => {});
   app.deps.state.update = async () => { throw new Error('disk full'); };
   const failures = () => logged.mock.calls.filter((c) => c.arguments[0] === 'code-live: reconcile failed:' && c.arguments[1] === 'disk full').length;
-  // turn_notification
+  // the instances hint for a turn
   host.finishTurn('cond-a', 'first');
-  await waitFor(() => failures() >= 1, { what: 'a logged failure for turn_notification' });
+  await waitFor(() => failures() >= 1, { what: 'a logged failure for the turn hint' });
   // host link reopen
   const before = failures();
   host.dropConnections();
   await waitFor(() => failures() > before, { what: 'a logged failure for link open' });
   // instances frame, with a pending ask so the ask-only run gets as far as writing
   const afterOpen = failures();
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, notify: false, frames: false });
-  host.broadcast({ t: 'instances', instances: host.state.instances });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, frames: false });
+  host.broadcast({ t: 'instances' });
   await waitFor(() => failures() > afterOpen, { what: 'a logged failure for instances' });
   // the direct entry point used at startup
   const beforeDirect = failures();
@@ -969,4 +967,285 @@ test('a questions section too big even for bare labels is announced as missing o
   assert.ok(ev.data.text.length <= 4000);
   assert.deepEqual(ev.data.ask, { kind: 'question', count: 1, truncated: true, dropped: true });
   assert.match(ev.data.text, /\n… \d+ more line\(s\) not shown$/);
+});
+
+// ---- the host announces a turn end by the bare instances hint alone ----
+
+// Sends the host's bare instances hint and waits until the pass it triggered has finished.
+async function hint(host, app, sse) {
+  await app.deps.announcer.watch('cond-a'); // a no-op for a watched conductor, queued behind earlier passes
+  const lists = listReads(host);
+  host.broadcast({ t: 'instances' });
+  await waitFor(() => listReads(host) > lists, { what: "the hint's instance-list read" });
+  await app.deps.announcer.watch('cond-a'); // resolves after the hint's pass
+  await settle(app, sse);
+}
+
+// Appends one turn as the host streams it and returns its turn_end.
+function streamTurn(host, msgId, text) {
+  host.addEvent('cond-a', { kind: 'message_start', msgId });
+  host.addEvent('cond-a', { kind: 'text_delta', msgId, blockIdx: 0, text });
+  host.addEvent('cond-a', { kind: 'assistant_message', msgId, blockIdx: 0, message: { content: [{ type: 'text', text }] } });
+  return host.addEvent('cond-a', { kind: 'turn_end', isError: false, stopReason: 'end_turn' });
+}
+
+// Invariant: the host sends no turn_notification, so the instances hint alone announces the reply to a send.
+test('the reply to a send is announced from the instances hint alone (the host sends no turn_notification)', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  const sent = await callTool(app, 'send_to_conductor', { session: 'cond-a', text: 'go' });
+  assert.equal(sent.ok, true);
+  const end = streamTurn(host, 'r1', 'the reply');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10 });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => [a.sessionId, a.text, a.turnSeq]), [['cond-a', 'the reply', end._seq]]);
+});
+
+// Invariant: a turn that ends while the conductor waits on a worker stays silent and unread until it settles, then is announced once.
+test('a turn that ends while the conductor waits on a worker is announced once it settles', async (t) => {
+  const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
+  streamTurn(host, 'r1', 'dispatched a worker');
+  host.setRow('cond-a', { status: 'idle', awaitingWake: true, liveTurnEnds: 1, lastResponseAt: 10 });
+  const reads = eventReads(host);
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse), []);
+  assert.equal(eventReads(host), reads, 'no events are read while it is on a worker');
+  assert.equal(cursor(app).lastHandledTurnSeq, -1, 'the cursor is untouched');
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['dispatched a worker']);
+});
+
+// Invariant: a hint for a settled conductor whose liveTurnEnds has not changed costs one list read and no events read.
+test('a hint for a settled conductor with an unchanged liveTurnEnds reads no events', async (t) => {
+  const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
+  host.finishTurn('cond-a', 'one turn', { frames: false });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['one turn']);
+  const reads = eventReads(host);
+  const lists = listReads(host);
+  for (let i = 0; i < 3; i++) await hint(host, app, sse);
+  assert.equal(eventReads(host), reads);
+  assert.ok(listReads(host) >= lists + 3);
+  assert.equal(announces(sse).length, 1);
+});
+
+// Invariant: only a turn end the host counted (liveTurnEnds bumped) triggers an announcement from the hint.
+test('a turn end that does not bump liveTurnEnds is not announced by the hint', async (t) => {
+  const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
+  streamTurn(host, 'r1', 'a nudge-chain turn');
+  host.setRow('cond-a', { status: 'idle', lastResponseAt: 10 });
+  const reads = eventReads(host);
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse), []);
+  assert.equal(eventReads(host), reads);
+});
+
+// ---- review round 1: stale rows, failed passes, a missing counter, status clauses ----
+
+const rowOf = (host, id = 'cond-a') => host.state.instances.find((i) => i.id === id);
+
+// Makes the first instance-list read return a list captured before `act` ran on the host, as a read
+// that raced the host does; later reads are real.
+function staleFirstList(t, app, act) {
+  const real = app.deps.api.listInstances.bind(app.deps.api);
+  let calls = 0;
+  t.mock.method(app.deps.api, 'listInstances', async () => {
+    if (calls++ > 0) return real();
+    const captured = structuredClone(await real());
+    act();
+    return captured;
+  });
+}
+
+// Invariant: a pass whose instance list predates the ask its events show announces the turn once, with the ask.
+test('a stale row does not announce a turn without its ask and then again with it', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  staleFirstList(t, app, () => host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'Two quick things.', frames: false }));
+  await app.deps.announcer.watch('cond-a', { seq: -1 });
+  await app.deps.announcer.reconcileRows();
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => [a.text.split('\n')[0], a.ask?.kind ?? null]), [['Two quick things.', 'question']]);
+});
+
+// Invariant: the same holds for a single-conductor reconcile whose row was read before the ask.
+test('a single-conductor reconcile on a stale row announces the turn once, with the ask', async (t) => {
+  const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
+  staleFirstList(t, app, () => host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'Two quick things.', frames: false }));
+  await app.deps.announcer.reconcile('cond-a');
+  await app.deps.announcer.reconcile('cond-a');
+  await settle(app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.ask?.kind ?? null), ['question']);
+});
+
+// Invariant: a pass whose events read failed leaves the counter unrecorded, so the next hint announces the turn.
+test('a turn is announced by a later hint after an events read failed', async (t) => {
+  const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
+  t.mock.method(console, 'error', () => {});
+  streamTurn(host, 'r1', 'lost once');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10 });
+  const failing = t.mock.method(app.deps.api, 'getEvents', async () => { throw Object.assign(new Error('HOST_UNAVAILABLE'), { code: 'HOST_UNAVAILABLE' }); });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse), []);
+  failing.mock.restore();
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['lost once']);
+});
+
+// Invariant: a pass that throws while writing state leaves the counter unrecorded, so the next hint announces the turn.
+test('a turn is announced by a later hint after a state write failed', async (t) => {
+  const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
+  t.mock.method(console, 'error', () => {});
+  streamTurn(host, 'r1', 'lost once');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10 });
+  const update = app.deps.state.update;
+  app.deps.state.update = async () => { throw new Error('disk full'); };
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse), []);
+  app.deps.state.update = update;
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['lost once']);
+});
+
+// Invariant: a settled row with no usable liveTurnEnds is reconciled on every hint, and logged once per conductor.
+test('a settled row with no liveTurnEnds announces every turn, logging once', async (t) => {
+  const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
+  const logged = t.mock.method(console, 'error', () => {});
+  delete rowOf(host).liveTurnEnds;
+  for (const n of [1, 2, 3]) {
+    streamTurn(host, `r${n}`, `turn ${n}`);
+    await hint(host, app, sse);
+  }
+  assert.deepEqual(announces(sse).map((a) => a.text), ['turn 1', 'turn 2', 'turn 3']);
+  assert.equal(logged.mock.calls.filter((c) => String(c.arguments[0]).includes('cond-a')).length, 1);
+});
+
+// Invariant: a conductor busy only through displayStatus running, or only through waitingOnJob, is not read until that clears.
+for (const [field, busy, clear] of [['displayStatus', 'running', 'idle'], ['waitingOnJob', true, false]]) {
+  test(`a turn end while ${field} is ${busy} is announced once, when it clears`, async (t) => {
+    const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
+    streamTurn(host, 'r1', 'held back');
+    host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, [field]: busy });
+    const reads = eventReads(host);
+    await hint(host, app, sse);
+    assert.deepEqual(announces(sse), []);
+    assert.equal(eventReads(host), reads);
+    host.setRow('cond-a', { [field]: clear });
+    await hint(host, app, sse);
+    assert.deepEqual(announces(sse).map((a) => a.text), ['held back']);
+  });
+}
+
+// Invariant: a counter that goes backwards (a fresh host instance) still announces the new turn.
+test('a liveTurnEnds that resets to a lower value announces the new turn', async (t) => {
+  const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
+  streamTurn(host, 'r1', 'before the restart');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 3 });
+  await hint(host, app, sse);
+  streamTurn(host, 'r2', 'after the restart');
+  host.setRow('cond-a', { liveTurnEnds: 0 });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['before the restart', 'after the restart']);
+});
+
+// Invariant: a conductor pruned and added again starts with no remembered counter, so its next turn is announced even at the same count.
+test('a conductor re-added after a prune has its next turn announced at an unchanged counter', async (t) => {
+  const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
+  streamTurn(host, 'r1', 'first');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1 });
+  await hint(host, app, sse);
+  host.setRow('cond-a', { project: 'code-live' });
+  await app.deps.announcer.reconcileRows();
+  assert.equal(cursor(app), undefined, 'pruned');
+  host.setRow('cond-a', { project: '.conduct' });
+  await app.deps.announcer.watch('cond-a');
+  streamTurn(host, 'r2', 'second');
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['first', 'second']);
+});
+
+// Invariant: a pass whose list showed a settled conductor, but whose conductor went on a worker before the events were read, announces nothing until it settles.
+test('a stale settled row does not announce a turn that ended on a worker', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  staleFirstList(t, app, () => host.finishTurn('cond-a', 'dispatched a worker', { frames: false, row: { awaitingWake: true } }));
+  await app.deps.announcer.watch('cond-a', { seq: -1 });
+  await app.deps.announcer.reconcileRows();
+  await settle(app, sse);
+  assert.deepEqual(announces(sse), []);
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['dispatched a worker']);
+});
+
+// ---- review round 2 ----
+
+// Invariant: a pass downgraded to ask-only because the conductor went busy during the events read does not record the counter, so the reply is announced once the work clears at the same counter.
+test('a pass downgraded by a busy fresh row does not lose the turn', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  streamTurn(host, 'r1', 'held back once');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1 });
+  staleFirstList(t, app, () => host.setRow('cond-a', { awaitingWake: true }));
+  await app.deps.announcer.watch('cond-a', { seq: -1 });
+  await app.deps.announcer.reconcileRows();
+  await settle(app, sse);
+  assert.deepEqual(announces(sse), []);
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['held back once']);
+});
+
+// Invariant: a row that has no liveTurnEnds from the first pass on (no remembered counter) is reconciled on every hint, and logged once.
+test('a row with no liveTurnEnds before the first pass announces every turn, logging once', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  const logged = t.mock.method(console, 'error', () => {});
+  delete rowOf(host).liveTurnEnds;
+  await app.deps.announcer.watch('cond-a', { seq: -1 });
+  await app.deps.announcer.reconcileRows();
+  for (const n of [1, 2, 3]) {
+    streamTurn(host, `r${n}`, `turn ${n}`);
+    await hint(host, app, sse);
+  }
+  assert.deepEqual(announces(sse).map((a) => a.text), ['turn 1', 'turn 2', 'turn 3']);
+  assert.equal(logged.mock.calls.filter((c) => String(c.arguments[0]).includes('cond-a')).length, 1);
+});
+
+// Invariant: the row a full pass decides on is read after the events: a change made during the events read is seen.
+test('a conductor that goes busy during the events read is not announced until it settles', async (t) => {
+  const { host, app, sse } = await setup(t);
+  streamTurn(host, 'r1', 'held back');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1 });
+  const real = app.deps.api.getEvents.bind(app.deps.api);
+  const during = t.mock.method(app.deps.api, 'getEvents', async (...args) => {
+    const data = await real(...args);
+    host.setRow('cond-a', { awaitingWake: true });
+    return data;
+  });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse), []);
+  during.mock.restore();
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['held back']);
+});
+
+// Invariant: a hint that fully reconciles N settled conductors costs 1 + N instance-list reads (the snapshot, then one fresh read each).
+test('settled asks on two announced conductors cost one list read plus one per conductor', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: ['cond-a', 'cond-b'] });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'A asks.', frames: false });
+  host.finishAsk('cond-b', { kind: 'plan', plan: 'Step 1', planPath: '/plans/b.md', prose: 'B plans.', frames: false });
+  host.requests.length = 0;
+  host.broadcast({ t: 'instances' });
+  await sse.next('announce', (d) => d.sessionId === 'cond-a');
+  await sse.next('announce', (d) => d.sessionId === 'cond-b');
+  await settle(app, sse);
+  assert.equal(listReads(host), 3);
 });

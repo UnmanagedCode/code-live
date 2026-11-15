@@ -127,6 +127,10 @@ function runState(inst) {
   return shown;
 }
 
+// True when nothing is in flight: the host's "finished" run state, which is
+// neither mid-turn, running subagents, on a worker nor on a job.
+export const isSettled = (inst) => runState(inst) === 'idle';
+
 export function summarize(inst) {
   return {
     sessionId: inst.id,
