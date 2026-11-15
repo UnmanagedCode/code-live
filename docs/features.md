@@ -117,3 +117,15 @@ The manifest sets `frontend.keepAlive`, so code-conductor keeps the Code Live pa
 - **A call that ends while the page is hidden** (resume attempts exhausted, Gemini closing the socket) goes to `error` and stops the microphone. The `error` badge and a transcript line are there when you return.
 - **What ends the page:** Stop or Disable of the plugin, a Restart or Update from Settings → Plugins, a version switch, or reloading the browser tab. The call ends with it.
 - **A call survives a backend restart that completes within the resume window** (the spaced resume attempts described under Connecting). The Gemini socket does not go through the backend, so a restart alone doesn't touch it; only a `goAway` or socket drop needs the backend, for a fresh token. If one lands while the backend is down longer than that window, the call ends in `error`. The page's event stream reconnects by itself (retrying with a growing delay while the host answers 502/503), announcements made while the backend was down are replayed, and a tool call made in that window returns `CLIENT_ERROR` to Gemini. A Gemini resume in that window waits and retries (see Connecting).
+
+## Watch voice
+
+A watch (Wear OS) can start a full voice session with one tap, through the backend's [watch bridge](protocol.md#watch-bridge-apiwatch). The backend holds the Gemini session; the watch only sends microphone audio and plays what comes back.
+
+- **Same as the page:** the model catalog (default: the first pinned model; the watch may name another), the voice and custom instructions from Settings, the tools, the system prompt, tool calls, and spoken conductor announcements.
+- **One watch at a time.** A new connection replaces the old one.
+- **A dropped connection resumes within 2 minutes.** The watch reconnects with its resume token and keeps the same session. After 2 minutes, or after the user hangs up, the next connection starts a new conversation.
+- **Updates made while the watch was away are spoken after it reconnects:** the 10 newest, in order, preceded by a spoken note when older ones were dropped.
+- **Page and watch together:** both speak every announcement, and the watch conversation does not appear in the page's transcript.
+- **Use earbuds:** the server does no echo handling, so speaker audio that leaks into the microphone can make Gemini interrupt itself.
+

@@ -15,6 +15,9 @@ import { createHostMcp } from './src/hostMcp.js';
 import { createAnnouncer } from './src/announcer.js';
 import { createConductorService } from './src/conductor.js';
 import { createSseHub } from './src/sse.js';
+import { callTool } from './src/tools.js';
+import { createWatchBridge } from './src/watchBridge.js';
+import { createWatchUpgrade } from './src/watchUpgrade.js';
 import { securityHeaders, sendJson, sendText, readJsonBody, loadStaticFiles, sendStatic } from './src/http.js';
 import { ROUTES } from './src/routes.js';
 
@@ -27,7 +30,7 @@ const STATUS_BY_CODE = {
   GEMINI_ERROR: 502, HOST_UNAVAILABLE: 502, HOST_HTTP_ERROR: 502, STORE_CORRUPT: 500,
 };
 
-// `opts` injects test seams: fetch, WebSocket, clock, link timings and the dist directory.
+// `opts` injects test seams: fetch, clock, link timings, the dist directory and the watch bridge/upgrade options.
 export async function buildDeps(config, opts = {}) {
   const keyStore = createKeyStore({ dir: config.dataDir });
   const prefs = createPrefsStore({ dir: config.dataDir });
@@ -35,24 +38,35 @@ export async function buildDeps(config, opts = {}) {
   await state.load();
   const headers = securityHeaders(config.geminiWsUrl);
   const sse = createSseHub({ headers, ...(opts.sse ?? {}) });
-  const publish = (event, data) => sse.publish(event, data);
+  // `watch` is created below, after the collaborators it needs; conductor updates reach it through here.
+  let watch;
+  const publish = (event, data) => {
+    sse.publish(event, data);
+    if (event === 'announce') watch.announce(data);
+  };
   const api = createCcApi({ baseUrl: config.conductorUrl, ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) });
   const link = createCcLink({ url: config.hostWsUrl, ...(opts.link ?? {}) });
   const hostMcp = createHostMcp({ baseUrl: config.conductorUrl, ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) });
   const announcer = createAnnouncer({ api, link, state, publish });
   const service = createConductorService({ api, link, announcer, hostMcp });
   const gemini = createGemini({ base: config.geminiBase, wsUrl: config.geminiWsUrl, keyStore, prefsStore: prefs, ...(opts.now ? { now: opts.now } : {}), ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) });
+  watch = createWatchBridge({
+    mintToken: (modelId, resumeHandle) => gemini.mintToken({ modelId, resumeHandle }),
+    callTool: (name, args) => callTool(name, args, service),
+    ...(opts.watch ?? {}),
+  });
+  const watchUpgrade = createWatchUpgrade({ bridge: watch, ...(opts.watchUpgrade ?? {}) });
   link.on('open', () => publish('host', { connected: true }));
   link.on('close', () => publish('host', { connected: false }));
   const distDir = opts.distDir ?? DIST_DIR;
   const { files: staticFiles, built: uiBuilt } = await loadStaticFiles(distDir);
-  return { config, headers, keyStore, prefs, state, sse, api, hostMcp, link, announcer, service, gemini, distDir, staticFiles, uiBuilt };
+  return { config, headers, keyStore, prefs, state, sse, api, hostMcp, link, announcer, service, gemini, watch, watchUpgrade, distDir, staticFiles, uiBuilt };
 }
 
 export function createServer(deps) {
   const { headers } = deps;
   const table = new Map(ROUTES.map((r) => [`${r.method} ${r.path}`, r]));
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     let pathname;
     try {
       pathname = new URL(req.url, 'http://localhost').pathname;
@@ -84,6 +98,8 @@ export function createServer(deps) {
       sendJson(res, status ?? 500, status ? { error: e.message, code: e.code } : { error: 'internal error', code: 'INTERNAL_ERROR' }, headers);
     }
   });
+  server.on('upgrade', (req, socket, head) => deps.watchUpgrade.handle(req, socket, head));
+  return server;
 }
 
 // listen with retry-on-EADDRINUSE: a just-restarted backend may find the old
@@ -120,6 +136,7 @@ export async function start(env = process.env) {
   process.once('SIGTERM', () => {
     deps.link.stop();
     deps.sse.closeAll();
+    deps.watchUpgrade.closeAll();
     server.close(() => process.exit(0));
   });
   return { server, deps };

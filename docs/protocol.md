@@ -1,6 +1,6 @@
 # Protocol
 
-Interface contracts of the code-live backend, and the code-conductor and Gemini APIs it uses. The host's plugin proxy maps `/plugins/code-live/<x>` to the backend's `/<x>`. The page uses only relative URLs, so the paths below are what the backend sees.
+Interface contracts of the code-live backend, and the code-conductor and Gemini APIs it uses. The host's plugin proxy maps `/plugins/code-live/<x>` to the backend's `/<x>`, WebSocket upgrades included. The page uses only relative URLs, so the paths below are what the backend sees.
 
 ## Common rules
 
@@ -238,7 +238,7 @@ The reply is `{result:{content:[{type:"text",text}…], isError?}}` or `{error:{
 
 ### Live socket
 
-The page connects to `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=<urlencoded token>`, sends `{"setup":{}}`, and is live on `{"setupComplete":{}}`. Without `setupComplete` within 15 s (`setupTimeoutMs`), the client closes the socket and treats the attempt as failed. Server frames may be text or binary JSON, and empty `{}` frames are ignored.
+The page connects to `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=<urlencoded token>`, sends `{"setup":{}}`, and is live on `{"setupComplete":{}}`. Without `setupComplete` within 15 s (`setupTimeoutMs`), the client closes the socket and treats the attempt as failed. Server frames may be text or binary JSON, and empty `{}` frames are ignored. The backend runs the same client (`createLiveSession`) for the [watch bridge](#watch-bridge-apiwatch), with the same token mint, tool round-trip, cancellation and resume.
 
 **Client → Gemini:**
 
@@ -261,3 +261,87 @@ The page connects to `wss://generativelanguage.googleapis.com/ws/google.ai.gener
 | `toolCallCancellation.ids` | responses for those ids are dropped |
 | `sessionResumptionUpdate{newHandle,resumable}` | handle kept when `resumable` and non-empty |
 | `goAway` | resume: new token with the handle, new socket (old one closed with 1000) |
+
+## Watch bridge: `/api/watch`
+
+A WebSocket for a thin audio client (the Wear OS watch). The backend holds the Gemini Live session; the watch only carries PCM. The session has the page's model catalog, voice, custom instructions, tools, system prompt and spoken conductor updates. Handled by `src/watchUpgrade.js` (gate, keepalive, backpressure), `src/watchBridge.js` (session) and `src/watchProtocol.js` (constants, request parse).
+
+**URL:** `wss://<node>.ts.net[:<funnelPort>]/plugins/code-live/api/watch[?model=<id>]` through a Tailscale Funnel and the code-conductor plugin proxy; the port is omitted on 443. Standalone or local: `ws://127.0.0.1:<PORT>/api/watch`.
+
+**Reachability, per hop:**
+
+| hop | effect on the watch |
+|---|---|
+| Tailscale Funnel | ends TLS; the watch must trust the node's certificate |
+| code-hub auth proxy (the share's front door) | checks `Authorization: Basic` on the upgrade (`401` otherwise), then forwards every header unchanged, so the header reaches code-live |
+| code-conductor upgrade guard | an upgrade with no `Origin` header passes; a mismatched `Origin` is refused |
+| code-conductor plugin proxy | forwards the upgrade to the backend with the `/plugins/code-live` prefix stripped; `404` for a bad path, `503` when the backend is not running |
+
+**Request headers:**
+
+| header | required | value |
+|---|---|---|
+| `Authorization` | through the Funnel | `Basic base64(<share user>:<share password>)` |
+| `X-Code-Live-Resume` | only to resume | the `resumeToken` of the last `ready` (`RESUME_HEADER`; it stays out of the URL) |
+| `Origin` | **must be absent** | any `Origin` is refused `403` (WebSockets skip CORS, so a browser page must not reach the bridge) |
+
+**Query:** `model` (optional): an id from `GET api/models`, default `MODELS[0].id`. It is ignored on a successful resume. No subprotocol, no compression. The server pings every 20 s (`pingIntervalMs`); a peer that misses a pong is dropped and can resume.
+
+**Handshake refusals (HTTP, before the upgrade):**
+
+| status | from | when |
+|---|---|---|
+| `401` | code-hub | missing or wrong Basic credentials |
+| `404` | backend, code-conductor | wrong path; unknown plugin |
+| `403` | backend, code-conductor | an `Origin` header |
+| `400` / `426` | `ws` | malformed WebSocket handshake |
+| `503` | code-conductor | the backend is not running |
+
+**Watch → server:**
+
+| frame | content |
+|---|---|
+| binary | raw PCM16 little-endian mono at **16 000 Hz**; 100 ms = 3200 bytes recommended. Accepted: an even length of 2 … `MAX_AUDIO_FRAME_BYTES` (16 000, 500 ms). Audio sent before `ready`, or during `state: reconnecting`, is discarded |
+| text | not accepted: close `1003` |
+| close `1000` | the user hung up: the session ends and is not resumable |
+
+**Server → watch:**
+
+| frame | when / meaning |
+|---|---|
+| binary | Gemini audio: raw PCM16 LE mono at **24 000 Hz**, one frame per Gemini audio part, variable size, in play order. It can arrive faster than real time |
+| `{"type":"ready","resumeToken":"<43 chars>","model":"<id>","resumed":<bool>,"inputRate":16000,"outputRate":24000}` | the session is live. The token replaces any earlier one. `resumed:true`: the session was reopened with the stored resumption handle; `false`: a new conversation |
+| `{"type":"state","state":"reconnecting"}` / `{"type":"state","state":"live"}` | Gemini's connection recycle (about every 10 minutes, or an unexpected close with a handle) and its recovery; audio is dropped meanwhile |
+| `{"type":"speaking"}` | before the first audio frame of a model turn |
+| `{"type":"turn_complete"}` | the model turn ended; not sent for `interactionStatus: IN_PROGRESS` |
+| `{"type":"interrupted"}` | the user barged in: drop all queued and playing audio received so far (one socket is ordered, so everything before this frame is stale) |
+| `{"type":"tool","phase":"start","id","name"}` | a [tool](#tools) is running |
+| `{"type":"tool","phase":"end","id","name","ok":<bool>[,"code"]}` | it finished; `code` is the [tool error code](#tool-results) when `ok` is false. No args or results are sent |
+| `{"type":"tool","phase":"cancelled","ids":[…]}` | Gemini cancelled those calls |
+| `{"type":"error","code","message"}` | always followed by a close. `code`: `NO_API_KEY`, `GEMINI_ERROR`, `UNKNOWN_MODEL` (from the token mint), `SESSION_LOST`, `INTERNAL_ERROR`. `message` is the Live client's detail, key-scrubbed |
+
+A watch ignores unknown `type` values.
+
+**Close codes (server → watch):**
+
+| code | name | resumable | the watch should |
+|---|---|---|---|
+| 1000 | normal | no | reply to its own 1000 |
+| 1001 | going away (backend stopping) | no (state is in memory) | reconnect fresh after a back-off |
+| 1003 | text frame sent | no | fix the client |
+| 1007 | empty or odd-length audio frame | no | fix the client |
+| 1009 | audio frame over `MAX_AUDIO_FRAME_BYTES` | no | fix the client |
+| 1011 | internal error | no | reconnect fresh |
+| 4400 | `BAD_REQUEST`: unknown `model` (after an `error` frame) | no | fix the request |
+| 4409 | `SUPERSEDED`: another watch connection took over | no | stop; do not fight the newer one |
+| 4500 | `SESSION_FAILED` (after an `error` frame) | no | show `message`; reconnect fresh on the user's tap |
+| 4508 | `SLOW_CONSUMER`: more than `maxBufferedBytes` (2 MiB) unsent | yes | resume; the close frame is best-effort, so the watch may see only a dropped socket |
+
+**Session, resume and queue:**
+
+- **One session per backend process.** A connection without a matching token ends any existing session (an attached socket gets `4409`) and starts a new one.
+- **Detach:** any socket loss other than a watch close `1000` (no close frame, a missed pong, `4508`, any other code from the watch) closes the Gemini connection at once and keeps the resumption handle for `RESUME_GRACE_MS` (120 s).
+- **Resume:** reconnect within that window with `X-Code-Live-Resume`. The token is random, single-use, held in memory and never logged; each `ready` issues a new one, and the previous token stops working when `ready` is sent. An expired, used or unknown token is a fresh connection (`resumed:false`). If Gemini refuses the handle, the bridge starts one fresh session and reports `resumed:false`. Suggested back-off: 0.5 s, 1 s, 2 s, 4 s … within the window, then a fresh connect.
+- **Conductor updates** use `formatAnnouncement` (the text the page injects; see [Live socket](#live-socket)). Spoken at once while live; otherwise (connecting, reconnecting, detached) queued, at most `MAX_QUEUED_ANNOUNCEMENTS` (10) newest. On the next `live`, the bridge sends `DROPPED_MARKER(n)` first when older ones were dropped (it starts with `code-live notice:` so it cannot pose as a conductor and asks only for reads), then the queue in order.
+- **Echo:** the server does no echo handling. The watch captures with `VOICE_COMMUNICATION` and an echo canceller where available; barge-in is Gemini's own activity detection.
+- **Never logged:** the request URL, headers (`Authorization` included) and the token. Log lines are fixed strings and close codes.

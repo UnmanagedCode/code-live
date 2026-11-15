@@ -166,16 +166,19 @@ export function createLiveSession({
   return {
     get state() { return state; },
     get micPaused() { return paused; },
+    // The latest resumption handle; null before one arrives and after disconnect().
+    get resumeHandle() { return handle; },
 
-    async connect(modelId) {
+    // `resumeHandle` continues an earlier conversation; the page connects without one.
+    async connect(modelId, resumeHandle = null) {
       if (state !== 'idle' && state !== 'error') return;
       const gen = ++generation;
       model = modelId;
-      handle = null;
+      handle = resumeHandle;
       cancelled.clear();
       setState('connecting');
       try {
-        await open(gen, null);
+        await open(gen, resumeHandle);
         if (gen === generation) setState('live');
       } catch (e) {
         if (gen === generation) setState('error', String(e?.message ?? e));

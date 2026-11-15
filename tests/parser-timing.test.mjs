@@ -1,6 +1,6 @@
 // Pins: every parser of untrusted input (request bodies and targets, model and
-// conductor output, host bodies, upstream errors, and the page's announcement
-// and Live message handling) stays linear on its worst input shape. Each case is
+// conductor output, host bodies, upstream errors, the watch bridge's request and
+// audio frames, and the announcement text builder and Live message handling) stays linear on its worst input shape. Each case is
 // timed at doubling sizes (best of 3, each from a collected heap): the largest
 // size must finish within LIMIT_MS, and once the time is measurable, a fourfold
 // span of input must not come near the sixteenfold growth of a quadratic. Also pins that the linear rewrites of
@@ -20,7 +20,8 @@ import { createConductorService } from '../src/conductor.js';
 import { textParts, truncateBody, truncate, renderQuestions, renderPlan, assistantText, summarize, MAX_TEXT } from '../src/hostEvents.js';
 import { assembleMessages, bondedSelection, messageBody, parseMessageKey } from '../src/eventMessages.js';
 import { createGemini } from '../src/gemini.js';
-import { installAnnouncements } from '../frontend/src/lib/announcements.js';
+import { parseWatchRequest, audioFrameToBase64, MAX_AUDIO_FRAME_BYTES } from '../src/watchProtocol.js';
+import { installAnnouncements, formatAnnouncement } from '../frontend/src/lib/announcements.js';
 import { createTranscriptStore } from '../frontend/src/lib/transcriptStore.js';
 import { createLiveSession } from '../frontend/src/lib/liveSession.js';
 import { tempDir, SENTINEL_KEY } from './helpers.mjs';
@@ -282,4 +283,33 @@ test("truncateBody's prose head gives the old regex output on generated replies"
     if (out.text !== section) kept++;
   }
   assert.ok(kept > 1000, `the generator keeps some prose (${kept})`);
+});
+
+test('watch bridge: request target, resume header and audio frames', async () => {
+  const shapes = {
+    'many query pairs': (n) => `/api/watch?${'k=v&'.repeat(n / 4)}model=x`,
+    'repeated model': (n) => `/api/watch?${'model=a&'.repeat(n / 8)}`,
+    'long model value': (n) => `/api/watch?model=${'a'.repeat(n)}`,
+    'percent escapes': (n) => `/api/watch?model=${'%2e'.repeat(n / 3)}`,
+  };
+  for (const [name, make] of Object.entries(shapes)) {
+    await assertLinear(`parseWatchRequest ${name}`, make, (url) => parseWatchRequest({ url, headers: {} }));
+  }
+  await assertLinear('parseWatchRequest long resume header', (n) => 'a'.repeat(n), (h) => parseWatchRequest({ url: '/api/watch', headers: { 'x-code-live-resume': h } }));
+  await assertLinear('audioFrameToBase64', (n) => Buffer.alloc(n, 7), (buf) => audioFrameToBase64(buf), [2_000, 4_000, 8_000, MAX_AUDIO_FRAME_BYTES]);
+});
+
+test('watch bridge: formatAnnouncement runs on the backend thread and stays linear', async () => {
+  const shapes = {
+    'separator run': (n) => ' '.repeat(n),
+    'space run before a non-marker': (n) => ' '.repeat(n) + 'x',
+    'spaced marker words': (n) => 'CONDUCTOR' + ' '.repeat(n) + 'X',
+    'invisible run': (n) => '​'.repeat(n) + 'CONDUCTOR UPDATE',
+    'combining run': (n) => 'C' + '́'.repeat(n),
+    'many marker lines': (n) => 'AWAITING ANSWER\n'.repeat(n / 16),
+    'CRLF run': (n) => '\r\n'.repeat(n / 2),
+  };
+  for (const [name, make] of Object.entries(shapes)) {
+    await assertLinear(`formatAnnouncement ${name}`, (n) => ({ sessionId: make(n), title: make(n), text: make(n), ask: { kind: 'plan', planPath: make(n) } }), formatAnnouncement);
+  }
 });

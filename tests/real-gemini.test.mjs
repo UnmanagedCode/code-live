@@ -11,14 +11,14 @@ import { loadConfig } from '../src/config.js';
 import { createGemini } from '../src/gemini.js';
 import { MODELS } from '../src/models.js';
 import { createLiveSession } from '../frontend/src/lib/liveSession.js';
+import { CONNECT_ONLY } from './helpers.mjs';
 
 const RUN = process.env.RUN_REAL_GEMINI === '1';
-// On the real API this model usually never delivers a toolCall: after its
-// filler it says a system error occurred or goes silent. The setup already
+// CONNECT_ONLY models usually never deliver a toolCall on the real API: after the
+// filler the model says a system error occurred or goes silent. The setup already
 // meets the model doc's async-only rules (NON_BLOCKING, no scheduling), so the
 // failure is upstream; the README known limitation gives the conditions that
-// reproduce it. Its smoke test checks connect and spoken replies only.
-const CONNECT_ONLY = new Set(['gemini-3.8-live-extended-thinking']);
+// reproduce it. Their smoke test checks connect and spoken replies only.
 const TIMEOUT = 60000;
 // Every pinned model is checked live with a non-default voice and appended text.
 const prefsStore = { get: async () => ({ voice: 'Puck', customPrompt: 'Keep every reply to one short sentence.' }) };
