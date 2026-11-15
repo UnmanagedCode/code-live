@@ -8,7 +8,7 @@
 // upstream leg is bounded (real-time audio rate, Gemini socket backlog, connection
 // rate); and no frame or log line carries the Gemini key, the resume token or
 // Authorization.
-import { test } from 'node:test';
+import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
@@ -22,6 +22,9 @@ import { createWatchUpgrade, PING_INTERVAL_MS, MAX_BUFFERED_BYTES, CLOSE_GRACE_M
 import { startFakeGemini } from './fakes/fakeGemini.mjs';
 import { startFakeHost } from './fakes/fakeHost.mjs';
 import { startApp, req, sseClient, callTool, waitFor, SENTINEL_KEY, CONDUCTOR_A, WORKER } from './helpers.mjs';
+
+// Every test waits on sockets and events; a regression must fail fast instead of hanging.
+const test = (name, fn) => nodeTest(name, { timeout: 15000 }, fn);
 
 const PREFIX = SENTINEL_KEY.slice(0, 12);
 const allFrames = []; // every frame any client in this file received
@@ -564,27 +567,36 @@ test('inbound audio is held to real time; the excess is dropped, counted and nev
   assert.deepEqual(audioMsgs(s).map((m) => m.realtimeInput.audio.data), [1, 2, 3, 4, 6].map((i) => pcm(16000, i).toString('base64')), 'the fifth frame was dropped');
   for (let i = 0; i < 20; i++) { clock.t += 100; c.ws.send(pcm(3200, 7)); } // the watch's own pace
   await waitFor(() => audioMsgs(s).length === 25, { what: 'every frame at the real-time pace' });
+  // The allowance after that pace is 100 ms of audio: a 500 ms frame is over it (the refill baseline moved with every frame).
+  clock.t += 100;
+  c.ws.send(pcm(16000, 8));
   c.ws.close(1000);
   await c.closed;
-  await waitFor(() => logs.slice(mark).some((l) => l.includes('dropped 1 audio frame(s)')), { what: 'the drop count' });
+  await waitFor(() => logs.slice(mark).some((l) => l.includes('dropped 2 audio frame(s)')), { what: 'the drop count' });
+  assert.equal(audioMsgs(s).length, 25, 'the late big frame was dropped');
 });
 
 test('a Gemini socket that stops reading detaches the watch with 4509, and it can resume', async (t) => {
-  const { gemini, connect, clock } = await setup(t, { watch: { maxUpstreamBuffered: 256 * 1024 } });
+  const timers = fakeTimers();
+  const { gemini, connect, clock } = await setup(t, { watch: { maxUpstreamBuffered: 256 * 1024, timers } });
   const c1 = connect();
   const r1 = await c1.ready();
   const s0 = await gemini.session(0);
   resumptionUpdate(s0, 'h1');
   await barrier(s0, c1);
+  assert.equal(timers.pending(), 0, 'attached: no grace timer');
   s0.stopReading();
   let sent = 0;
   while (c1.ws.readyState === WebSocket.OPEN && sent < 6000) {
     for (let i = 0; i < 20; i++) { clock.t += 1000; c1.ws.send(pcm(16000)); sent++; } // always within the rate
     await new Promise((r) => setImmediate(r));
   }
+  assert.ok(sent < 6000, 'backlog never crossed the cap');
   assert.equal(await c1.closed, 4509, `closed after ${sent} frames`);
+  assert.equal(timers.pending(), 1, 'detached once: one grace timer');
   const c2 = connect(resumeWith(r1.resumeToken));
   assert.equal((await c2.ready()).resumed, true);
+  assert.equal(timers.pending(), 0, 'the resume cleared it; the socket close did not detach a second time');
 });
 
 test('connection attempts are rate limited, and a refused one leaves the live session alone', async (t) => {
@@ -592,12 +604,15 @@ test('connection attempts are rate limited, and a refused one leaves the live se
   let last;
   for (let i = 0; i < 10; i++) { last = connect(); await last.ready(); }
   const refused = connect();
-  assert.equal((await refused.nextJson('error')).code, 'RATE_LIMITED');
+  const err = await refused.nextJson('error');
+  assert.deepEqual([err.code, err.retryAfterMs], ['RATE_LIMITED', 60000], 'the oldest attempt leaves the window in a full window');
+  assert.equal(typeof err.message, 'string');
   assert.equal(await refused.closed, 4429);
   assert.equal(last.ws.readyState, WebSocket.OPEN, 'the live session was not superseded');
   clock.t += 59999;
   const still = connect();
-  assert.equal((await still.nextJson('error')).code, 'RATE_LIMITED', 'the window has not passed');
+  const again = await still.nextJson('error');
+  assert.deepEqual([again.code, again.retryAfterMs], ['RATE_LIMITED', 1], 'the window has not passed; one ms is left');
   clock.t += 1;
   assert.match((await connect().ready()).resumeToken, RESUME_TOKEN_RE);
 });
@@ -781,6 +796,53 @@ test('client pings are answered and a compression offer is declined', async (t) 
   const ponged = new Promise((resolve) => c.ws.once('pong', resolve));
   c.ws.ping();
   await ponged;
+});
+
+test('a clock that jumps back or reads NaN adds no audio allowance', async (t) => {
+  // The bridge reads the clock at the connect check, at attach, then once per audio frame after ready.
+  const script = [1000, 1000, 1000, 1000, 1000, 1000, 1000, NaN, 0, 500];
+  let last = 0;
+  const now = () => { last = script.length > 0 ? script.shift() : last; return last; };
+  const { gemini, connect } = await setup(t, { watch: { now } });
+  const c = connect();
+  await c.ready();
+  const s = await gemini.session(0);
+  for (let i = 1; i <= 8; i++) c.ws.send(pcm(16000, i)); // frames 5, 6 (NaN) and 7 (back to 0) are over the burst
+  await waitFor(() => audioMsgs(s).length === 5, { what: 'the refilled frame' });
+  assert.deepEqual(audioMsgs(s).map((m) => m.realtimeInput.audio.data), [1, 2, 3, 4, 8].map((i) => pcm(16000, i).toString('base64')));
+});
+
+test('the connection cap counts resumes: the 11th upgrade is refused with retryAfterMs, and the session is untouched', async (t) => {
+  const { gemini, connect, gate } = await setup(t);
+  const c1 = connect();
+  const r1 = await c1.ready();
+  const s0 = await gemini.session(0);
+  resumptionUpdate(s0, 'h1');
+  await barrier(s0, c1);
+  c1.ws.terminate();
+  await s0.closed;
+  gate.hold(); // every attempt stays pending, so each supersedes the last and the token stays valid
+  let last;
+  for (let i = 0; i < 9; i++) { last = connect(resumeWith(r1.resumeToken)); await last.opened; }
+  const refused = connect(resumeWith(r1.resumeToken));
+  const err = await refused.nextJson('error');
+  assert.deepEqual([err.code, err.retryAfterMs], ['RATE_LIMITED', 60000]);
+  assert.equal(await refused.closed, 4429);
+  assert.equal(last.ws.readyState, WebSocket.OPEN, 'the pending attempt was not superseded by the refused one');
+  gate.release();
+  assert.equal((await last.ready()).resumed, true, 'the same token still resumes');
+});
+
+test('audio frames dropped before a detach are counted by the detach path', async (t) => {
+  const { connect } = await setup(t);
+  const c = connect();
+  await c.ready();
+  const mark = logs.length;
+  sendAudioFrames(c, 5, 16000);
+  await waitFor(() => logs.slice(mark).some((l) => l.includes('is being dropped')), { what: 'the first drop' });
+  c.ws.terminate(); // no close frame: the socket is lost, not hung up
+  await waitFor(() => logs.slice(mark).some((l) => l.includes('dropped 1 audio frame(s)')), { what: 'the count' });
+  assert.ok(logs.slice(mark).some((l) => l.includes('socket lost')), 'it was a detach');
 });
 
 test('nothing sent to the watch or logged carries the key, the resume token or Authorization', () => {

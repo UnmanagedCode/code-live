@@ -336,7 +336,7 @@ A watch ignores unknown `type` values.
 | 1011 | internal error | no | reconnect fresh |
 | 4400 | `BAD_REQUEST`: unknown `model` (after an `error` frame) | no | fix the request |
 | 4409 | `SUPERSEDED`: another connection took over (a fresh connect, or a resume that reused the token) | no | stop; do not fight the newer one. On a connection the client has already abandoned, treat it as stale, not fatal |
-| 4429 | `RATE_LIMITED`: more than `MAX_CONNECTS` (10) connection attempts in `CONNECT_WINDOW_MS` (60 s), after an `error` frame `RATE_LIMITED` | no | wait for the window to pass, then retry; the live session, if any, is untouched |
+| 4429 | `RATE_LIMITED`: more than `MAX_CONNECTS` (10) connections upgraded within `CONNECT_WINDOW_MS` (60 s), after an `error` frame `RATE_LIMITED` | no (nothing was started) | wait `retryAfterMs`, then resume with the **same** token. The session and its token are untouched and the 120 s grace keeps running from the last detach; this is neither a stale token nor a new conversation |
 | 4500 | `SESSION_FAILED` (after an `error` frame) | no | show `message`; reconnect fresh on the user's tap |
 | 4508 | `SLOW_CONSUMER`: more than `maxBufferedBytes` (2 MiB) unsent | yes | resume; the close frame is best-effort, so the watch may see only a dropped socket |
 | 4509 | `UPSTREAM_STALLED`: the Gemini connection holds more than `MAX_UPSTREAM_BUFFERED_BYTES` (1 MiB) of unsent audio | yes | resume |
@@ -353,9 +353,13 @@ A watch ignores unknown `type` values.
   - If Gemini refuses the handle, the bridge starts one fresh session and reports `resumed:false`.
   - Suggested back-off: 0.5 s, 1 s, 2 s, 4 s … within the window, then a fresh connect.
 - **After the window the server keeps no state and no bound** on fresh reconnects beyond the connection-rate cap below; how long to keep reconnecting is the client's choice.
-- **Connection-rate cap:** each connection attempt, fresh or resume, mints a Gemini token, so at most `MAX_CONNECTS` (10) are accepted per sliding `CONNECT_WINDOW_MS` (60 s). A refused attempt gets an `error` frame `RATE_LIMITED`, then close `4429`, and does not touch the live session.
+- **Connection-rate cap:**
+  - The cap counts every completed upgrade, fresh or resume, success or not (each mints a Gemini token), so a connect → drop loop spends one per cycle. At most `MAX_CONNECTS` (10) are accepted per rolling `CONNECT_WINDOW_MS` (60 s).
+  - The client keeps its attempts to at most `MAX_CONNECTS` per rolling `CONNECT_WINDOW_MS` regardless of success, for example at least 6 s between attempts even after a `ready`.
+  - A refused attempt gets an `error` frame `{"type":"error","code":"RATE_LIMITED","message":…,"retryAfterMs":<ms>}`, then close `4429`. `retryAfterMs` is the time until the oldest counted attempt leaves the window.
+  - A refusal touches nothing: the session, its resume token and the grace timer are as they were. Wait `retryAfterMs`, then resume with the same token.
 - **Upstream bounds:** inbound audio is held to real time (see above). If the Gemini connection's unsent backlog exceeds `MAX_UPSTREAM_BUFFERED_BYTES` the watch is detached with close `4509` and can resume.
-- **The server sends `1000` only to echo the watch's own `1000`.** It never closes with an unprompted `1000`; a session the server ends is `4500`, `4409`, `1001` or `1011`.
+- **The server never closes with an unprompted `1000`.** It sends `1000` only to echo the watch's own `1000`; every other server-initiated close uses a code in the table above.
 - **Shutdown:** the server closes every watch socket with `1001`, and terminates a socket whose peer has not finished closing after `CLOSE_GRACE_MS` (2 s).
 - **Pings and compression:** a client-initiated ping is answered with a pong, and a `permessage-deflate` offer is declined (nothing is negotiated). Both are harmless.
 - **Conductor updates** use `formatAnnouncement` (the text the page injects; see [Live socket](#live-socket)). Spoken at once while live; otherwise (connecting, reconnecting, detached) queued, at most `MAX_QUEUED_ANNOUNCEMENTS` (10) newest. On the next `live`, the bridge sends `DROPPED_MARKER(n)` first when older ones were dropped (it starts with `code-live notice:` so it cannot pose as a conductor and asks only for reads), then the queue in order.

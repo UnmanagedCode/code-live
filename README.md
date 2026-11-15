@@ -117,6 +117,7 @@ The backend exits with an error if `CONDUCTOR_PLUGIN_DATA_DIR` (absolute) or `CO
 
 - **The backend needs `npm install` to start.** Without `node_modules` it exits on the missing `ws`.
 - **The watch bridge's only gates are the funnel's Basic Auth (the code-hub share login) and the refusal of any `Origin` header.** The bridge itself has no secret, so anything that reaches code-live's port or passes Basic Auth can open a watch session, as it can already use the rest of the API.
+- **Anyone who passes the gate can use up the watch bridge's connection cap** (`MAX_CONNECTS` upgrades per minute) and lock the real watch out for up to 60 s (it is told `retryAfterMs`). That is no worse than the accepted supersede (`4409`), which already lets such a client replace the watch's session.
 - A live page and a live watch both speak every announcement, and the watch conversation is not shown in the page transcript.
 - One watch session at a time; a new connection supersedes the old one.
 - Watch resume state is in memory: a backend restart ends a watch session (close `1001`).

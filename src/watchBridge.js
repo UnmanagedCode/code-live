@@ -44,12 +44,13 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
 
   const noteDrops = (att) => { if (att?.audioDropped) log(`watch: dropped ${att.audioDropped} audio frame(s) over the real-time rate`); };
 
-  function connectAllowed() {
+  // 0 when the attempt is allowed (and counted); else the ms until the oldest counted attempt leaves the window.
+  function connectDelay() {
     const t = now();
     while (connects.length > 0 && t - connects[0] >= CONNECT_WINDOW_MS) connects.shift();
-    if (connects.length >= MAX_CONNECTS) return false;
+    if (connects.length >= MAX_CONNECTS) return Math.ceil(connects[0] + CONNECT_WINDOW_MS - t);
     connects.push(t);
-    return true;
+    return 0;
   }
 
   // Detaches the Live session, keeping its latest resume handle on `s`.
@@ -197,10 +198,11 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
   return {
     // `request` is parseWatchRequest's {model, resumeToken}.
     attach(ws, { model, resumeToken }) {
-      if (!connectAllowed()) {
+      const retryAfterMs = connectDelay();
+      if (retryAfterMs > 0) { // before anything else: the session and its token stay as they were
         log('watch: refused a connection (rate limit)');
         ws.on('error', () => {});
-        sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Too many connection attempts; wait a minute.' });
+        sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Too many connection attempts; wait and retry.', retryAfterMs });
         ws.close(CLOSE.RATE_LIMITED, 'RATE_LIMITED');
         return;
       }
@@ -228,8 +230,10 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
         if (b64 === null) { end(s, isBinary ? CLOSE.INVALID_PAYLOAD : CLOSE.UNSUPPORTED_DATA, isBinary ? 'bad audio frame' : 'text frame'); return; }
         if (!att.ready || !s.live) return;
         const t = now();
-        att.tokens = Math.min(AUDIO_BURST_BYTES, att.tokens + ((t - att.refilled) * AUDIO_BYTES_PER_SEC) / 1000);
-        att.refilled = t;
+        // A backwards or non-finite clock reading adds nothing, so a bad clock cannot lift the bound.
+        const elapsed = Number.isFinite(t) ? Math.max(0, t - att.refilled) : 0;
+        att.tokens = Math.min(AUDIO_BURST_BYTES, att.tokens + (elapsed * AUDIO_BYTES_PER_SEC) / 1000);
+        if (Number.isFinite(t)) att.refilled = t;
         if (data.length > att.tokens) { // audio is droppable
           if (att.audioDropped++ === 0) log('watch: audio over the real-time rate is being dropped');
           return;
