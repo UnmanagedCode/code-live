@@ -21,6 +21,8 @@ async function setup(t, { events = {}, watch = ['cond-a'], baseline = true } = {
     if (baseline) await app.deps.announcer.watch(id);
     else await app.deps.state.update({ watched: { ...app.deps.state.get().watched, [id]: { lastHandledTurnSeq: -1, lastHandledMsgId: null, lastHandledAskId: null } } });
   }
+  // A fresh SSE client gets no replay, so the pass `watch` queued finishes before it attaches.
+  await app.deps.announcer.reconcileRows();
   const sse = sseClient(`${app.url}/api/events`);
   await sse.ready;
   await sse.next('host');
@@ -1182,4 +1184,68 @@ test('a stale settled row does not announce a turn that ended on a worker', asyn
   host.setRow('cond-a', { awaitingWake: false });
   await hint(host, app, sse);
   assert.deepEqual(announces(sse).map((a) => a.text), ['dispatched a worker']);
+});
+
+// ---- review round 2 ----
+
+// Invariant: a pass downgraded to ask-only because the conductor went busy during the events read does not record the counter, so the reply is announced once the work clears at the same counter.
+test('a pass downgraded by a busy fresh row does not lose the turn', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  streamTurn(host, 'r1', 'held back once');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1 });
+  staleFirstList(t, app, () => host.setRow('cond-a', { awaitingWake: true }));
+  await app.deps.announcer.watch('cond-a', { seq: -1 });
+  await app.deps.announcer.reconcileRows();
+  await settle(app, sse);
+  assert.deepEqual(announces(sse), []);
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['held back once']);
+});
+
+// Invariant: a row that has no liveTurnEnds from the first pass on (no remembered counter) is reconciled on every hint, and logged once.
+test('a row with no liveTurnEnds before the first pass announces every turn, logging once', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  const logged = t.mock.method(console, 'error', () => {});
+  delete rowOf(host).liveTurnEnds;
+  await app.deps.announcer.watch('cond-a', { seq: -1 });
+  await app.deps.announcer.reconcileRows();
+  for (const n of [1, 2, 3]) {
+    streamTurn(host, `r${n}`, `turn ${n}`);
+    await hint(host, app, sse);
+  }
+  assert.deepEqual(announces(sse).map((a) => a.text), ['turn 1', 'turn 2', 'turn 3']);
+  assert.equal(logged.mock.calls.filter((c) => String(c.arguments[0]).includes('cond-a')).length, 1);
+});
+
+// Invariant: the row a full pass decides on is read after the events: a change made during the events read is seen.
+test('a conductor that goes busy during the events read is not announced until it settles', async (t) => {
+  const { host, app, sse } = await setup(t);
+  streamTurn(host, 'r1', 'held back');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1 });
+  const real = app.deps.api.getEvents.bind(app.deps.api);
+  const during = t.mock.method(app.deps.api, 'getEvents', async (...args) => {
+    const data = await real(...args);
+    host.setRow('cond-a', { awaitingWake: true });
+    return data;
+  });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse), []);
+  during.mock.restore();
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['held back']);
+});
+
+// Invariant: a hint that fully reconciles N settled conductors costs 1 + N instance-list reads (the snapshot, then one fresh read each).
+test('settled asks on two announced conductors cost one list read plus one per conductor', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: ['cond-a', 'cond-b'] });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'A asks.', frames: false });
+  host.finishAsk('cond-b', { kind: 'plan', plan: 'Step 1', planPath: '/plans/b.md', prose: 'B plans.', frames: false });
+  host.requests.length = 0;
+  host.broadcast({ t: 'instances' });
+  await sse.next('announce', (d) => d.sessionId === 'cond-a');
+  await sse.next('announce', (d) => d.sessionId === 'cond-b');
+  await settle(app, sse);
+  assert.equal(listReads(host), 3);
 });
