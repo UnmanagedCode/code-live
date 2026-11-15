@@ -15,7 +15,7 @@ export const AUDIO_BYTES_PER_SEC = 32000;
 export const AUDIO_BURST_BYTES = 64000;
 // Bytes the Gemini socket may hold unsent before the client is detached (resumable).
 export const MAX_UPSTREAM_BUFFERED_BYTES = 1024 * 1024;
-// Connection attempts (fresh or resume; each mints a Gemini token) allowed per sliding window.
+// Connection attempts (every completed upgrade, fresh or resume, whether or not it mints a Gemini token) allowed per sliding window.
 export const MAX_CONNECTS = 10;
 export const CONNECT_WINDOW_MS = 60000;
 export const MAX_QUEUED_ANNOUNCEMENTS = 10;

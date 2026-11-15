@@ -371,7 +371,7 @@ A client ignores unknown `type` values.
   - Suggested back-off: 0.5 s, 1 s, 2 s, 4 s … within the window, then a fresh connect.
 - **After the window the server keeps no state and no bound** on fresh reconnects beyond the connection-rate cap below; how long to keep reconnecting is the client's choice.
 - **Connection-rate cap:**
-  - The cap counts every completed upgrade, fresh or resume, success or not (each mints a Gemini token), so a connect → drop loop spends one per cycle. At most `MAX_CONNECTS` (10) are accepted per rolling `CONNECT_WINDOW_MS` (60 s).
+  - The cap counts every completed upgrade, fresh or resume, whether or not a Gemini token is minted (an attempt that ends in `UNKNOWN_MODEL` or `NO_API_KEY` counts although none is; most attempts do mint one), so a connect → drop loop spends one per cycle. At most `MAX_CONNECTS` (10) are accepted per rolling `CONNECT_WINDOW_MS` (60 s).
   - The client keeps its attempts to at most `MAX_CONNECTS` per rolling `CONNECT_WINDOW_MS` regardless of success, for example at least 6 s between attempts even after a `ready`.
   - A refused attempt gets an `error` frame `{"type":"error","code":"RATE_LIMITED","message":…,"retryAfterMs":<ms>}`, then close `4429`. `retryAfterMs` is the time until the oldest counted attempt leaves the window.
   - A refusal touches nothing: the session, its resume token and the grace timer are as they were. Wait `retryAfterMs`, then resume with the same token.
