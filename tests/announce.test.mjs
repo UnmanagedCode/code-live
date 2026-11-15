@@ -21,8 +21,6 @@ async function setup(t, { events = {}, watch = ['cond-a'], baseline = true } = {
     if (baseline) await app.deps.announcer.watch(id);
     else await app.deps.state.update({ watched: { ...app.deps.state.get().watched, [id]: { lastHandledTurnSeq: -1, lastHandledMsgId: null, lastHandledAskId: null } } });
   }
-  // The pass a watch triggers has finished before the test acts on the host.
-  await app.deps.announcer.reconcileRows();
   const sse = sseClient(`${app.url}/api/events`);
   await sse.ready;
   await sse.next('host');
@@ -237,6 +235,10 @@ const QUESTIONS = [
   { question: 'Which checks?', header: 'Checks', multiSelect: true, options: [{ label: 'Lint', description: 'style' }, { label: 'Test', description: 'unit' }] },
 ];
 const announces = (sse) => sse.events.filter((e) => e.event === 'announce').map((e) => e.data);
+// The pass that `watch` queues reads the host on its own schedule. A test that counts host reads
+// waits for it first, so the count is of the pass under test.
+const afterWatchPass = (app) => app.deps.announcer.reconcileRows();
+const heldAsk = (kind) => ({ awaitingUser: kind, awaitingUserSource: 'tool', awaitingWake: true });
 // Waits until everything published so far has been received.
 async function settle(app, sse) {
   app.deps.sse.publish('marker', {});
@@ -666,8 +668,9 @@ test('an ask answered before a conductor is first acted on is not announced', as
 
 test('asks pending on two announced conductors are both announced from one instances frame', async (t) => {
   const { host, app, sse } = await setup(t, { watch: ['cond-a', 'cond-b'] });
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'A asks.', frames: false });
-  host.finishAsk('cond-b', { kind: 'plan', plan: 'Step 1', planPath: '/plans/b.md', prose: 'B plans.', frames: false });
+  await afterWatchPass(app);
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'A asks.', frames: false, row: heldAsk('question') });
+  host.finishAsk('cond-b', { kind: 'plan', plan: 'Step 1', planPath: '/plans/b.md', prose: 'B plans.', frames: false, row: heldAsk('plan') });
   host.requests.length = 0;
   host.broadcast({ t: 'instances' });
   await sse.next('announce', (d) => d.sessionId === 'cond-a');
@@ -847,8 +850,9 @@ test('a sub-agent turn_end is not a turn of the conductor', async (t) => {
 
 test('an unchanged ask state costs one events read, however many instances frames follow', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   host.requests.length = 0;
-  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, row: heldAsk('question') });
   for (let i = 0; i < 6; i++) host.broadcast({ t: 'instances' });
   await sse.next('announce');
   await app.deps.announcer.reconcileRows();
@@ -862,6 +866,7 @@ test('an unchanged ask state costs one events read, however many instances frame
 
 test('a row ask with no matching event settles after one probe; a new ask state probes again', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   host.requests.length = 0;
   // The row claims an ask, but the events window holds no such event.
   host.setRow('cond-a', { awaitingUser: 'plan', awaitingUserSource: 'tool', lastResponseAt: 50 });
@@ -996,6 +1001,7 @@ test('the reply to a send is announced from the instances hint alone (the host s
 // Invariant: a turn that ends while the conductor waits on a worker stays silent and unread until it settles, then is announced once.
 test('a turn that ends while the conductor waits on a worker is announced once it settles', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   streamTurn(host, 'r1', 'dispatched a worker');
   host.setRow('cond-a', { status: 'idle', awaitingWake: true, liveTurnEnds: 1, lastResponseAt: 10 });
   const reads = eventReads(host);
@@ -1011,6 +1017,7 @@ test('a turn that ends while the conductor waits on a worker is announced once i
 // Invariant: a hint for a settled conductor whose liveTurnEnds has not changed costs one list read and no events read.
 test('a hint for a settled conductor with an unchanged liveTurnEnds reads no events', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   host.finishTurn('cond-a', 'one turn', { frames: false });
   await hint(host, app, sse);
   assert.deepEqual(announces(sse).map((a) => a.text), ['one turn']);
@@ -1025,6 +1032,7 @@ test('a hint for a settled conductor with an unchanged liveTurnEnds reads no eve
 // Invariant: only a turn end the host counted (liveTurnEnds bumped) triggers an announcement from the hint.
 test('a turn end that does not bump liveTurnEnds is not announced by the hint', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   streamTurn(host, 'r1', 'a nudge-chain turn');
   host.setRow('cond-a', { status: 'idle', lastResponseAt: 10 });
   const reads = eventReads(host);
@@ -1063,6 +1071,7 @@ test('a stale row does not announce a turn without its ask and then again with i
 // Invariant: the same holds for a single-conductor reconcile whose row was read before the ask.
 test('a single-conductor reconcile on a stale row announces the turn once, with the ask', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   staleFirstList(t, app, () => host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'Two quick things.', frames: false }));
   await app.deps.announcer.reconcile('cond-a');
   await app.deps.announcer.reconcile('cond-a');
@@ -1073,6 +1082,7 @@ test('a single-conductor reconcile on a stale row announces the turn once, with 
 // Invariant: a pass whose events read failed leaves the counter unrecorded, so the next hint announces the turn.
 test('a turn is announced by a later hint after an events read failed', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   t.mock.method(console, 'error', () => {});
   streamTurn(host, 'r1', 'lost once');
   host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10 });
@@ -1087,6 +1097,7 @@ test('a turn is announced by a later hint after an events read failed', async (t
 // Invariant: a pass that throws while writing state leaves the counter unrecorded, so the next hint announces the turn.
 test('a turn is announced by a later hint after a state write failed', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   t.mock.method(console, 'error', () => {});
   streamTurn(host, 'r1', 'lost once');
   host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10 });
@@ -1102,6 +1113,7 @@ test('a turn is announced by a later hint after a state write failed', async (t)
 // Invariant: a settled row with no usable liveTurnEnds is reconciled on every hint, and logged once per conductor.
 test('a settled row with no liveTurnEnds announces every turn, logging once', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   const logged = t.mock.method(console, 'error', () => {});
   delete rowOf(host).liveTurnEnds;
   for (const n of [1, 2, 3]) {
@@ -1116,6 +1128,7 @@ test('a settled row with no liveTurnEnds announces every turn, logging once', as
 for (const [field, busy, clear] of [['displayStatus', 'running', 'idle'], ['waitingOnJob', true, false]]) {
   test(`a turn end while ${field} is ${busy} is announced once, when it clears`, async (t) => {
     const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
     streamTurn(host, 'r1', 'held back');
     host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, [field]: busy });
     const reads = eventReads(host);
@@ -1131,6 +1144,7 @@ for (const [field, busy, clear] of [['displayStatus', 'running', 'idle'], ['wait
 // Invariant: a counter that goes backwards (a fresh host instance) still announces the new turn.
 test('a liveTurnEnds that resets to a lower value announces the new turn', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   streamTurn(host, 'r1', 'before the restart');
   host.setRow('cond-a', { status: 'idle', liveTurnEnds: 3 });
   await hint(host, app, sse);
@@ -1143,6 +1157,7 @@ test('a liveTurnEnds that resets to a lower value announces the new turn', async
 // Invariant: a conductor pruned and added again starts with no remembered counter, so its next turn is announced even at the same count.
 test('a conductor re-added after a prune has its next turn announced at an unchanged counter', async (t) => {
   const { host, app, sse } = await setup(t);
+  await afterWatchPass(app);
   streamTurn(host, 'r1', 'first');
   host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1 });
   await hint(host, app, sse);
@@ -1154,4 +1169,17 @@ test('a conductor re-added after a prune has its next turn announced at an uncha
   streamTurn(host, 'r2', 'second');
   await hint(host, app, sse);
   assert.deepEqual(announces(sse).map((a) => a.text), ['first', 'second']);
+});
+
+// Invariant: a pass whose list showed a settled conductor, but whose conductor went on a worker before the events were read, announces nothing until it settles.
+test('a stale settled row does not announce a turn that ended on a worker', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  staleFirstList(t, app, () => host.finishTurn('cond-a', 'dispatched a worker', { frames: false, row: { awaitingWake: true } }));
+  await app.deps.announcer.watch('cond-a', { seq: -1 });
+  await app.deps.announcer.reconcileRows();
+  await settle(app, sse);
+  assert.deepEqual(announces(sse), []);
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['dispatched a worker']);
 });

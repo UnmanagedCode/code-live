@@ -182,6 +182,7 @@ export async function startFakeHost({ instances = [], events = {}, port = 0 } = 
     endTurn(id, rowPatch = {}, frames = true) {
       const row = state.instances.find((i) => i.id === id);
       row.status = 'idle';
+      row.displayStatus = 'idle';
       row.liveTurnEnds = (row.liveTurnEnds ?? 0) + 1;
       row.lastResponseAt = (row.lastResponseAt ?? 0) + 1;
       Object.assign(row, rowPatch);
