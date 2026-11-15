@@ -970,3 +970,48 @@ test('a questions section too big even for bare labels is announced as missing o
   assert.deepEqual(ev.data.ask, { kind: 'question', count: 1, truncated: true, dropped: true });
   assert.match(ev.data.text, /\n… \d+ more line\(s\) not shown$/);
 });
+
+// ---- the host announces a turn end by the bare instances hint alone ----
+
+// Sends the host's bare instances hint and waits until the pass it triggered has finished.
+async function hint(host, app, sse) {
+  await app.deps.announcer.watch('cond-a'); // a no-op for a watched conductor, queued behind earlier passes
+  const lists = listReads(host);
+  host.broadcast({ t: 'instances' });
+  await waitFor(() => listReads(host) > lists, { what: "the hint's instance-list read" });
+  await app.deps.announcer.watch('cond-a'); // resolves after the hint's pass
+  await settle(app, sse);
+}
+
+// Appends one turn as the host streams it and returns its turn_end.
+function streamTurn(host, msgId, text) {
+  host.addEvent('cond-a', { kind: 'message_start', msgId });
+  host.addEvent('cond-a', { kind: 'text_delta', msgId, blockIdx: 0, text });
+  host.addEvent('cond-a', { kind: 'assistant_message', msgId, blockIdx: 0, message: { content: [{ type: 'text', text }] } });
+  return host.addEvent('cond-a', { kind: 'turn_end', isError: false, stopReason: 'end_turn' });
+}
+
+// Invariant: the host sends no turn_notification, so the instances hint alone announces the reply to a send.
+test('the reply to a send is announced from the instances hint alone (the host sends no turn_notification)', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  const sent = await callTool(app, 'send_to_conductor', { session: 'cond-a', text: 'go' });
+  assert.equal(sent.ok, true);
+  const end = streamTurn(host, 'r1', 'the reply');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10 });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => [a.sessionId, a.text, a.turnSeq]), [['cond-a', 'the reply', end._seq]]);
+});
+
+// Invariant: a turn that ends while the conductor waits on a worker stays silent and unread until it settles, then is announced once.
+test('a turn that ends while the conductor waits on a worker is announced once it settles', async (t) => {
+  const { host, app, sse } = await setup(t);
+  streamTurn(host, 'r1', 'dispatched a worker');
+  host.setRow('cond-a', { status: 'idle', awaitingWake: true, liveTurnEnds: 1, lastResponseAt: 10 });
+  const reads = eventReads(host);
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse), []);
+  assert.equal(eventReads(host), reads, 'no events are read while it is on a worker');
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['dispatched a worker']);
+});
