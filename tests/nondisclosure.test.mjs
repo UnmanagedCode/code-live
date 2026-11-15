@@ -101,4 +101,20 @@ test('the stored key never appears in any response', async (t) => {
     }
   }
   assert.equal(await app.deps.keyStore.get(), SENTINEL_KEY, 'the probes left the key stored');
+
+  // The voice path is not in ROUTES (it is an upgrade): its refusals and a plain GET must not carry the key either.
+  const raw = await new Promise((resolve, reject) => {
+    const r = http.request(u('/api/voice'), { headers: { Connection: 'Upgrade', Upgrade: 'websocket', Origin: 'https://evil.example', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Version': '13' } }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve(`${res.statusCode} ${JSON.stringify(res.headers)} ${body}`));
+    });
+    r.on('error', reject);
+    r.end();
+  });
+  assert.match(raw, /^403 /, 'an upgrade with an Origin is refused');
+  const plain = await req(u('/api/voice'));
+  for (const text of [raw, plain.text, JSON.stringify([...plain.headers])]) {
+    for (const needle of [SENTINEL_KEY, PREFIX]) assert.ok(!text.includes(needle), 'the voice path leaked the key');
+  }
 });

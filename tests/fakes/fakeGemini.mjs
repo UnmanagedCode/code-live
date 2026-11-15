@@ -42,7 +42,11 @@ export async function startFakeGemini() {
     if (url.pathname !== LIVE_PATH) { socket.destroy(); return; }
     wss.handleUpgrade(req, socket, head, (ws) => {
       const token = url.searchParams.get('access_token');
-      if (!issued.has(token) || connectMode === 'reject') { ws.close(1008, 'invalid token'); return; }
+      if (!issued.has(token) || connectMode === 'reject' || connectMode === 'reject-once') {
+        if (connectMode === 'reject-once') connectMode = 'ok';
+        ws.close(1008, 'invalid token');
+        return;
+      }
       issued.delete(token); // single use
       const messages = [];
       const waiters = [];
@@ -51,6 +55,8 @@ export async function startFakeGemini() {
         messages,
         send: (obj) => ws.send(Buffer.from(JSON.stringify(obj)), { binary: true }),
         close: (code = 1000, reason) => ws.close(code, reason),
+        // The peer stops reading: its receive buffer fills and the client's sends back up.
+        stopReading: () => ws._socket.pause(),
         // Resolves with the next (or an already received, unconsumed) client
         // message matching `predicate`.
         next(predicate = () => true) {
@@ -81,7 +87,7 @@ export async function startFakeGemini() {
     requests,
     sessions,
     setMintFailure(f) { mintFailure = f; },
-    // 'ok' | 'reject' (close before setupComplete) | 'silent' (never send setupComplete)
+    // 'ok' | 'reject' (close before setupComplete) | 'reject-once' (reject the next connect, then 'ok') | 'silent' (never send setupComplete)
     setConnectMode(m) { connectMode = m; },
     async session(i) {
       while (sessions.length <= i) await new Promise((r) => sessionWaiters.push(r));

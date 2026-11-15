@@ -117,3 +117,19 @@ The manifest sets `frontend.keepAlive`, so code-conductor keeps the Code Live pa
 - **A call that ends while the page is hidden** (resume attempts exhausted, Gemini closing the socket) goes to `error` and stops the microphone. The `error` badge and a transcript line are there when you return.
 - **What ends the page:** Stop or Disable of the plugin, a Restart or Update from Settings → Plugins, a version switch, or reloading the browser tab. The call ends with it.
 - **A call survives a backend restart that completes within the resume window** (the spaced resume attempts described under Connecting). The Gemini socket does not go through the backend, so a restart alone doesn't touch it; only a `goAway` or socket drop needs the backend, for a fresh token. If one lands while the backend is down longer than that window, the call ends in `error`. The page's event stream reconnects by itself (retrying with a growing delay while the host answers 502/503), announcements made while the backend was down are replayed, and a tool call made in that window returns `CLIENT_ERROR` to Gemini. A Gemini resume in that window waits and retries (see Connecting).
+
+## Voice clients
+
+Any thin audio client (a Wear OS watch first; later a phone, a Pi or a CLI) can start a full voice session through the backend's [voice endpoint](protocol.md#voice-endpoint-apivoice). The backend holds the Gemini session; the client only sends microphone audio and plays what comes back.
+
+- **Same as the page:** the model catalog (default: the first pinned model; the client may name another), the voice and custom instructions from Settings, the tools, the system prompt, tool calls, and spoken conductor announcements.
+- **Live captions of both speakers.** The client receives `transcript` frames for what the user said and what Gemini said, as increments to append (see [Captions](protocol.md#captions)). They are live only: never stored, never replayed after a resume.
+- **One client at a time, whatever its kind.** A new connection replaces the old one.
+- **A `client` label names the client in the backend's logs** (for example `watch`); it has no other effect and carries no authority.
+- **No typed input.** A text frame from the client closes the connection with `1003` (`TEXT_NOT_SUPPORTED`).
+- **Limits:** audio faster than real time is dropped, a Gemini connection that stops accepting audio detaches the client (it can resume), and more than 10 connection attempts a minute are refused.
+- **A dropped connection resumes within 2 minutes.** The client reconnects with its resume token and the session is reopened with the stored resumption handle (`ready.resumed` reports it). After 2 minutes, or after the user hangs up, the next connection starts a new conversation.
+- **Updates made while the client was away are spoken after it reconnects:** the 10 newest, in order, preceded by a spoken note when older ones were dropped.
+- **Page and client together:** both speak every announcement, and the client's conversation does not appear in the page's transcript.
+- **Echo:** the server does no echo handling. On a built-in speaker the client mutes its microphone while Gemini speaks and interrupting is a local action (a tap); with earbuds the microphone stays open and speaking interrupts Gemini. Wire details: [protocol](protocol.md#voice-endpoint-apivoice).
+

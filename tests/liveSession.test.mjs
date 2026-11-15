@@ -491,3 +491,35 @@ test('disconnect, a failed resume and a no-handle close all clear the pause', as
   assert.equal(session.micPaused, false);
   assert.deepEqual(micEvents(events), [true, false, true, false, true, false]);
 });
+
+// Invariant: connect(model, handle) opens the first socket with that handle and exposes it as resumeHandle until the
+// server replaces it; connect(model) (the page) sends no handle; disconnect() clears it.
+test('connect accepts a resume handle and exposes the latest one', async (t) => {
+  const { gemini, session } = await setup(t);
+  assert.equal(session.resumeHandle, null);
+  await session.connect('gemini-3.8-live', 'h0');
+  assert.deepEqual(mints(gemini)[0].body.bidiGenerateContentSetup.sessionResumption, { handle: 'h0' });
+  assert.equal(session.resumeHandle, 'h0');
+  const s0 = await gemini.session(0);
+  s0.send({ sessionResumptionUpdate: { newHandle: 'h9', resumable: true } });
+  await waitFor(() => session.resumeHandle === 'h9');
+  session.disconnect();
+  assert.equal(session.resumeHandle, null);
+  await session.connect('gemini-3.8-live');
+  assert.deepEqual(mints(gemini)[1].body.bidiGenerateContentSetup.sessionResumption, {}, 'the page path sends no handle');
+  assert.equal(session.resumeHandle, null);
+});
+
+// Invariant: bufferedAmount reads the current socket's unsent bytes: 0 with no socket, positive right after a send
+// to a peer that is not reading, 0 again after disconnect().
+test('bufferedAmount is 0 without a socket and counts unsent bytes while live', { timeout: 15000 }, async (t) => {
+  const { gemini, session } = await setup(t);
+  assert.equal(session.bufferedAmount, 0);
+  await session.connect('gemini-3.8-live');
+  const s0 = await gemini.session(0);
+  s0.stopReading();
+  session.sendAudio(Buffer.alloc(16000).toString('base64'));
+  assert.ok(session.bufferedAmount > 0, `buffered ${session.bufferedAmount}`);
+  session.disconnect();
+  assert.equal(session.bufferedAmount, 0);
+});

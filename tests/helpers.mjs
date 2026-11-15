@@ -7,6 +7,9 @@ import path from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { buildDeps, createServer } from '../server.js';
 
+// Models whose real-API smoke tests check connect and spoken replies only (no tool round-trip).
+export const CONNECT_ONLY = new Set(['gemini-3.8-live-extended-thinking']);
+
 export const SENTINEL_KEY = 'fake-gemini-key-SENTINEL-0123456789abcdef';
 
 // The data dir an app under `root` uses; nested so the first write creates it.
@@ -30,15 +33,16 @@ export async function waitFor(fn, { timeoutMs = 2000, what = 'condition' } = {})
 // Starts the app. `startLink` connects to the fake host's /ws and waits for
 // the first open; `root` reuses an existing root (restart tests);
 // `distDir` serves another UI build than frontend/dist; `fetchImpl` replaces the
-// backend's outbound fetch (under a test DOM, the global fetch is the DOM's).
-export async function startApp({ gemini, host, root: givenRoot, now, distDir, fetchImpl, link = {}, startLink = true, reconcileOnStart = true } = {}) {
+// backend's outbound fetch (under a test DOM, the global fetch is the DOM's);
+// `voice` / `voiceUpgrade` override the voice endpoint's and its transport's options.
+export async function startApp({ gemini, host, root: givenRoot, now, distDir, fetchImpl, link = {}, startLink = true, reconcileOnStart = true, voice, voiceUpgrade } = {}) {
   const root = givenRoot ?? await tempDir();
   const config = loadConfig({
     CONDUCTOR_PLUGIN_DATA_DIR: dataDirIn(root),
     CONDUCTOR_URL: host ? host.url : 'http://127.0.0.1:9',
     CODE_LIVE_GEMINI_BASE: gemini ? gemini.base : 'http://127.0.0.1:9',
   });
-  const deps = await buildDeps(config, { now, distDir, fetchImpl, link: { baseDelayMs: 5, maxDelayMs: 40, ackTimeoutMs: 300, ...link } });
+  const deps = await buildDeps(config, { now, distDir, fetchImpl, voice, voiceUpgrade, link: { baseDelayMs: 5, maxDelayMs: 40, ackTimeoutMs: 300, ...link } });
   const server = createServer(deps);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -56,6 +60,7 @@ export async function startApp({ gemini, host, root: givenRoot, now, distDir, fe
     async stop({ keepRoot = false } = {}) {
       deps.link.stop();
       deps.sse.closeAll();
+      deps.voiceUpgrade.closeAll();
       server.closeAllConnections?.();
       await new Promise((r) => server.close(r));
       if (!keepRoot) await fs.rm(root, { recursive: true, force: true });

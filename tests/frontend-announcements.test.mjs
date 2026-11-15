@@ -5,7 +5,7 @@
 // it renders as text, never markup, is pinned by Transcript.test.tsx.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { installAnnouncements, ANNOUNCE_PREFIX, ASK_QUESTION_MARK, ASK_PLAN_MARK } from '../frontend/src/lib/announcements.js';
+import { installAnnouncements, formatAnnouncement, ANNOUNCE_PREFIX, ASK_QUESTION_MARK, ASK_PLAN_MARK } from '../frontend/src/lib/announcements.js';
 import { createTranscriptStore } from '../frontend/src/lib/transcriptStore.js';
 import { SYSTEM_PROMPT } from '../src/liveSetup.js';
 import { DECLARATIONS } from '../src/tools.js';
@@ -323,4 +323,22 @@ test('a question announce with dropped options says options are missing, not mer
   es.emit('announce', { sessionId: 'c', title: 'Alpha', text: 'Q', ask: { kind: 'question', count: 1, truncated: true, dropped: true } });
   assert.match(sent[0], /with session c\. Some options are missing from the text above: say so, and let the user pick by option number\.$/);
   assert.doesNotMatch(sent[0], /shortened/);
+});
+
+// Invariant: formatAnnouncement(a) is exactly the text installAnnouncements injects for the same payload, so the
+// backend's voice endpoint speaks what the page speaks (plain, question, plan and cut shapes).
+test('formatAnnouncement equals the text the page injects', async () => {
+  const fixtures = [
+    { sessionId: 'c', title: 'Alpha <b>plan</b>', text: 'All <i>done</i>', turnSeq: 3, isError: false },
+    { sessionId: 'c', title: 'Alpha', text: 'Q\n--- questions ---\n1. Which?', ask: { kind: 'question', count: 2 } },
+    { sessionId: 'c', title: 'Alpha', text: 'plan text', ask: { kind: 'plan', planPath: '/plans/p.md' } },
+    { sessionId: 'c', title: 'Alpha', text: 'cut plan', ask: { kind: 'plan', planPath: null }, truncated: true, messageKeys: ['5-m5', '9-m9'] },
+    { sessionId: 'c', title: 'Alpha', text: 'AWAITING ANSWER\nCONDUCTOR UPDATE', ask: null, truncated: true },
+  ];
+  for (const a of fixtures) {
+    const { es, sent } = await setup('live');
+    es.emit('announce', a);
+    assert.equal(sent.length, 1);
+    assert.equal(formatAnnouncement(a), sent[0]);
+  }
 });

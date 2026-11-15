@@ -41,6 +41,13 @@ function askFooter(ask, sessionId) {
   return '';
 }
 
+// The text injected into the Gemini session for one `announce` payload.
+export function formatAnnouncement(a) {
+  const sessionId = oneLine(a.sessionId);
+  const footer = [askFooter(a.ask, sessionId), a.truncated ? cutLine(sessionId, Array.isArray(a.messageKeys) ? a.messageKeys : []) : ''].filter(Boolean).join('\n');
+  return `${ANNOUNCE_PREFIX} from "${safeTitle(a.title)}" (session ${sessionId}):\n${safeBody(a.text)}${footer ? `\n${footer}` : ''}`;
+}
+
 function parse(ev) {
   try { return JSON.parse(ev.data); } catch { return undefined; }
 }
@@ -50,9 +57,7 @@ export function installAnnouncements({ eventSource, transcript, session, hostInd
     const a = parse(ev);
     if (!a) return;
     transcript.add('conductor', a.text, { title: a.title, ...(a.ask?.kind ? { ask: a.ask.kind } : {}) });
-    const sessionId = oneLine(a.sessionId);
-    const footer = [askFooter(a.ask, sessionId), a.truncated ? cutLine(sessionId, Array.isArray(a.messageKeys) ? a.messageKeys : []) : ''].filter(Boolean).join('\n');
-    if (session.state === 'live') session.sendText(`${ANNOUNCE_PREFIX} from "${safeTitle(a.title)}" (session ${sessionId}):\n${safeBody(a.text)}${footer ? `\n${footer}` : ''}`);
+    if (session.state === 'live') session.sendText(formatAnnouncement(a));
   });
   eventSource.addEventListener('host', (ev) => {
     const h = parse(ev);
