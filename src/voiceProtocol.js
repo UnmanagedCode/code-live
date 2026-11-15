@@ -31,7 +31,7 @@ export const CLOSE = {
 // {ok:false, status} for a request that must be refused before the upgrade, else
 // {ok:true, model, resumeToken, client}. Never throws. The model is not validated here
 // (the token mint owns that); a resume header that is not a token is ignored. `client` is
-// null when absent; a label that fails CLIENT_LABEL_RE is refused 400.
+// null when absent; a label that fails CLIENT_LABEL_RE, or a repeated `client`, is refused 400.
 export function parseVoiceRequest(req) {
   let url;
   try {
@@ -42,8 +42,10 @@ export function parseVoiceRequest(req) {
   if (url.pathname !== VOICE_PATH) return { ok: false, status: 404 };
   // WebSockets are not bound by CORS, so a page in a browser must never reach this.
   if (req.headers.origin !== undefined) return { ok: false, status: 403 };
-  const client = url.searchParams.get('client');
-  if (client !== null && !CLIENT_LABEL_RE.test(client)) return { ok: false, status: 400 };
+  // One label at most: a repeated param is refused, so no unchecked value hides behind a valid one.
+  const labels = url.searchParams.getAll('client');
+  if (labels.length > 1 || (labels.length === 1 && !CLIENT_LABEL_RE.test(labels[0]))) return { ok: false, status: 400 };
+  const client = labels[0] ?? null;
   const header = req.headers[RESUME_HEADER];
   return {
     ok: true,

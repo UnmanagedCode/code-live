@@ -16,6 +16,7 @@ import { WebSocket } from 'ws';
 import { formatAnnouncement } from '../frontend/src/lib/announcements.js';
 import { MODELS } from '../src/models.js';
 import net from 'node:net';
+import { randomBytes as nodeRandomBytes } from 'node:crypto';
 import { RESUME_TOKEN_RE, MAX_AUDIO_FRAME_BYTES, TEXT_FRAME_REASON, parseVoiceRequest, CLOSE } from '../src/voiceProtocol.js';
 import { DROPPED_MARKER, RESUME_GRACE_MS, MAX_QUEUED_ANNOUNCEMENTS, AUDIO_BYTES_PER_SEC, AUDIO_BURST_BYTES, MAX_UPSTREAM_BUFFERED_BYTES, MAX_CONNECTS, CONNECT_WINDOW_MS } from '../src/voiceBridge.js';
 import { createVoiceUpgrade, PING_INTERVAL_MS, MAX_BUFFERED_BYTES, CLOSE_GRACE_MS } from '../src/voiceUpgrade.js';
@@ -295,6 +296,9 @@ test('a client label names the session in the log, and a bad one is refused befo
   const { connect, mints } = await setup(t);
   for (const bad of ['', 'x'.repeat(33), 'a%20b', '%0a', '%C3%A9', 'x%2Fy']) {
     assert.equal(await connect({ query: `?client=${bad}` }).refused, 400, `client=${bad}`);
+  }
+  for (const query of [`?client=watch&client=${'x'.repeat(33)}`, `?client=${'x'.repeat(33)}&client=watch`, '?client=watch&client=watch']) {
+    assert.equal(await connect({ query }).refused, 400, `a repeated client param is refused: ${query}`);
   }
   assert.equal(mints().length, 0, 'no refused label minted a token');
   const before = logs.length;
@@ -1040,13 +1044,184 @@ test('a refused resume leaves the detached session, its token and its grace time
   assert.equal((await ok.ready()).resumed, true, 'the same token still resumes');
 });
 
+const AUDIO_UP_SENTINEL = Buffer.from('CLIENT-AUDIO-SENTINEL-AB'); // even length
+const AUDIO_DOWN_SENTINEL = Buffer.from('GEMINI-AUDIO-SENTINEL-CD');
+const HEADER_SENTINEL = 'HEADER-SENTINEL-5b21e7';
+const ORIGIN_SENTINEL = 'https://origin-sentinel-9c3f.example';
+const WSKEY_SENTINEL = Buffer.from('wskey-sentinel-16').toString('base64'); // 16 bytes, as a real key
+const QUERY_SENTINEL = 'QUERY-SENTINEL-77d0aa';
+const PATH_SENTINEL = 'PATH-SENTINEL-31ce8b';
+const BAD_LABEL_SENTINEL = 'BAD-LABEL-SENTINEL!';
+const rawUpgrade = (app, target, headers) => new Promise((resolve, reject) => {
+  const r = http.request(`${app.url}${target}`, { headers: { Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', ...headers } }, (res) => { res.resume(); resolve(res.statusCode); });
+  r.on('upgrade', (res, socket) => { socket.destroy(); resolve(res.statusCode); });
+  r.on('error', reject);
+  r.end();
+});
+
+test('audio and request values sent to the endpoint reach their target and are never logged', async (t) => {
+  const { gemini, app, connect } = await setup(t);
+  const c = connect({ query: `?client=watch&unknown=${QUERY_SENTINEL}`, headers: { 'X-Custom': HEADER_SENTINEL, Cookie: `sid=${HEADER_SENTINEL}`, Host: 'host-sentinel-4d1e.example' } });
+  await c.ready();
+  const s = await gemini.session(0);
+  c.ws.send(AUDIO_UP_SENTINEL);
+  const up = await s.next((m) => m.realtimeInput?.audio);
+  assert.equal(up.realtimeInput.audio.data, AUDIO_UP_SENTINEL.toString('base64'), 'the sentinel audio reached Gemini');
+  s.send({ serverContent: { modelTurn: { parts: [audioPart(AUDIO_DOWN_SENTINEL)] } } });
+  assert.deepEqual((await c.next((f) => f.binary)).data, AUDIO_DOWN_SENTINEL, 'the sentinel audio reached the client');
+  // Refused upgrades: an Origin, a wrong path and a bad label, each carrying sentinels in headers, query and the WebSocket key.
+  const headers = { 'Sec-WebSocket-Key': WSKEY_SENTINEL, 'X-Custom': HEADER_SENTINEL };
+  assert.equal(await rawUpgrade(app, `/api/voice?model=${QUERY_SENTINEL}`, { ...headers, Origin: ORIGIN_SENTINEL }), 403);
+  assert.equal(await rawUpgrade(app, `/api/voice-${PATH_SENTINEL}?model=${QUERY_SENTINEL}`, headers), 404);
+  assert.equal(await rawUpgrade(app, `/api/voice?client=${encodeURIComponent(BAD_LABEL_SENTINEL)}&model=${QUERY_SENTINEL}`, headers), 400);
+  assert.ok(logs.some((l) => l.includes('refused upgrade')), 'the refused-upgrade path logged');
+});
+
+test('a text frame before ready closes 1003 TEXT_NOT_SUPPORTED, reaches nothing and ends the session', async (t) => {
+  const { gemini, connect, gate, mints } = await setup(t);
+  gate.hold(); // ready cannot happen yet
+  const mark = logs.length;
+  const c = connect();
+  await c.opened;
+  c.ws.send(JSON.stringify({ type: 'text', text: TEXT_SENTINEL }));
+  assert.equal(await c.closed, 1003);
+  assert.equal(c.closeInfo.reason, TEXT_FRAME_REASON);
+  assert.ok(logs.slice(mark).some((l) => l.includes('session ended')), 'the session ended');
+  gate.release();
+  const next = connect();
+  assert.equal((await next.ready()).resumed, false);
+  assert.ok(mints().length >= 1);
+  for (let i = 0; i < gemini.sessions.length; i++) assert.deepEqual(textMsgs(await gemini.session(i)), [], 'no Gemini session saw the text');
+  assert.ok(!c.frames.some((f) => !f.binary && f.data.type === 'ready'), 'the closed client never became ready');
+});
+
+test('a start that throws is INTERNAL_ERROR with its fixed message, then 1011', async (t) => {
+  let draws = 0;
+  // The first draw mints the session token in attach; the second, in start, throws.
+  const randomBytes = (n) => { if (++draws === 2) throw new Error('boom-SECRET-detail'); return nodeRandomBytes(n); };
+  const { connect } = await setup(t, { voice: { randomBytes } });
+  const c = connect();
+  assert.deepEqual(await c.nextJson('error'), { type: 'error', code: 'INTERNAL_ERROR', message: 'internal error' });
+  assert.equal(await c.closed, 1011);
+  assert.ok(!allFrames.some((f) => f.includes('boom-SECRET-detail')), 'the cause is not sent to the client');
+  assert.ok(!logs.some((l) => l.includes('boom-SECRET-detail')), 'the cause is not logged');
+});
+
+test('audio sent while reconnecting is discarded, not flushed on live', async (t) => {
+  const { gemini, connect, gate } = await setup(t);
+  const c = connect();
+  await c.ready();
+  const s0 = await gemini.session(0);
+  resumptionUpdate(s0, 'h1');
+  await barrier(s0, c);
+  gate.hold();
+  s0.send({ goAway: {} });
+  assert.equal((await c.nextJson('state')).state, 'reconnecting');
+  for (let i = 1; i <= 3; i++) c.ws.send(pcm(3200, i));
+  // The server handles a socket's frames in order, so its pong (after the audio) marks them as handled while reconnecting.
+  await new Promise((resolve) => { c.ws.once('pong', resolve); c.ws.ping(); });
+  gate.release();
+  assert.equal((await c.nextJson('state')).state, 'live');
+  const s1 = await gemini.session(1);
+  const marker = pcm(3200, 200);
+  c.ws.send(marker);
+  const m = await s1.next((x) => x.realtimeInput?.audio);
+  assert.equal(m.realtimeInput.audio.data, marker.toString('base64'), 'the first audio Gemini gets after recovery is the one sent after live');
+  assert.equal(audioMsgs(s1).length, 1);
+  assert.equal(audioMsgs(s0).length, 0, 'nothing reached the old connection either');
+});
+
+test('a client close with any code but 1000 detaches the session, which stays resumable', async (t) => {
+  const { gemini, connect } = await setup(t);
+  let c = connect();
+  let ready = await c.ready();
+  for (const [i, code] of [4000, 1001].entries()) {
+    const s = await gemini.session(i);
+    resumptionUpdate(s, `h${i}`);
+    await barrier(s, c);
+    c.ws.close(code);
+    await c.closed;
+    assert.equal(await s.closed, 1000, `Gemini is closed at once after the client's ${code}`);
+    c = connect(resumeWith(ready.resumeToken));
+    ready = await c.ready();
+    assert.equal(ready.resumed, true, `the session resumes after the client's ${code}`);
+  }
+});
+
+test('a transcript chunk reaches the client before any closer is sent', async (t) => {
+  const { gemini, connect } = await setup(t);
+  const c = connect();
+  await c.ready();
+  const s = await gemini.session(0);
+  s.send({ serverContent: { outputTranscription: { text: 'streaming' } } });
+  assert.deepEqual((await c.nextJson('transcript')), { type: 'transcript', role: 'model', text: 'streaming' });
+  assert.deepEqual(c.types(), ['ready', 'transcript'], 'delivered with no turn_complete or interrupted yet');
+  s.send({ serverContent: { inputTranscription: { text: 'also streaming' } } });
+  await c.nextJson('transcript');
+  assert.deepEqual(c.types(), ['ready', 'transcript', 'transcript']);
+});
+
+test('the smallest accepted audio frame, 2 bytes, is forwarded', async (t) => {
+  const { gemini, connect } = await setup(t);
+  const c = connect();
+  await c.ready();
+  const s = await gemini.session(0);
+  const frame = pcm(2, 5);
+  c.ws.send(frame);
+  const m = await s.next((x) => x.realtimeInput?.audio);
+  assert.deepEqual(m.realtimeInput.audio, { data: frame.toString('base64'), mimeType: 'audio/pcm;rate=16000' });
+});
+
+test('the connection cap counts attempts that were accepted but failed', async (t) => {
+  const { connect, mints } = await setup(t);
+  for (let i = 0; i < MAX_CONNECTS; i++) {
+    const c = connect({ query: '?model=nope' });
+    assert.equal((await c.nextJson('error')).code, 'UNKNOWN_MODEL');
+    assert.equal(await c.closed, 4400);
+  }
+  assert.equal(mints().length, 0, 'none of them reached Gemini');
+  const refused = connect();
+  const err = await refused.nextJson('error');
+  assert.deepEqual([err.code, err.retryAfterMs], ['RATE_LIMITED', CONNECT_WINDOW_MS]);
+  assert.equal(await refused.closed, CLOSE.RATE_LIMITED);
+});
+
+test('the client label has no authority: only the resume token resumes, and a resume may change the label', async (t) => {
+  const { gemini, connect } = await setup(t);
+  const c1 = connect({ query: '?client=watch' });
+  await c1.ready();
+  // The same label with no token, then with a wrong token, each starts fresh and supersedes.
+  const c2 = connect({ query: '?client=watch' });
+  assert.equal((await c2.ready()).resumed, false, 'the label alone does not resume');
+  assert.equal(await c1.closed, CLOSE.SUPERSEDED);
+  const c3 = connect({ query: '?client=watch', headers: { 'X-Code-Live-Resume': 'A'.repeat(43) } });
+  assert.equal((await c3.ready()).resumed, false, 'a wrong token with the same label does not resume');
+  assert.equal(await c2.closed, CLOSE.SUPERSEDED);
+  // A valid token with a different label resumes, and the session takes the new label.
+  const s2 = await gemini.session(2);
+  resumptionUpdate(s2, 'h3');
+  const r3 = { resumeToken: (c3.frames.find((f) => !f.binary && f.data.type === 'ready')).data.resumeToken };
+  await barrier(s2, c3);
+  c3.ws.terminate();
+  await s2.closed;
+  const mark = logs.length;
+  const c4 = connect({ ...resumeWith(r3.resumeToken), query: '?client=phone' });
+  assert.equal((await c4.ready()).resumed, true, 'the token resumes whatever the label');
+  c4.ws.close(1000);
+  await c4.closed;
+  const after = logs.slice(mark);
+  assert.ok(after.some((l) => l.includes('session resumed') && l.includes('(client phone)')), 'the resumed line carries the new label');
+  assert.ok(after.every((l) => !l.includes('watch')), 'the old label is gone after the resume');
+  assert.ok(after.some((l) => l.includes('session ended') && l.includes('(client phone)')));
+});
+
 test('nothing sent to the client or logged carries the key, the resume token, Authorization, a transcript or client text', () => {
   assert.ok(allFrames.length > 40, 'the suite exercised many frames');
   for (const f of allFrames) {
     assert.ok(!f.includes(SENTINEL_KEY) && !f.includes(PREFIX), 'a frame leaked the key');
   }
   assert.ok(logs.length > 5, 'the bridge logged its lifecycle');
-  const secrets = ['pw-SECRET-xyz', Buffer.from('user:pw-SECRET-xyz').toString('base64'), SENTINEL_KEY, PREFIX, 'Basic ', '/api/voice', 'client=', 'x-code-live-resume', TRANSCRIPT_SENTINEL, TEXT_SENTINEL];
+  const secrets = ['pw-SECRET-xyz', Buffer.from('user:pw-SECRET-xyz').toString('base64'), SENTINEL_KEY, PREFIX, 'Basic ', '/api/voice', 'client=', 'x-code-live-resume', TRANSCRIPT_SENTINEL, TEXT_SENTINEL, HEADER_SENTINEL, ORIGIN_SENTINEL, WSKEY_SENTINEL, QUERY_SENTINEL, PATH_SENTINEL, BAD_LABEL_SENTINEL, 'host-sentinel-4d1e', AUDIO_UP_SENTINEL.toString('latin1'), AUDIO_UP_SENTINEL.toString('base64'), AUDIO_DOWN_SENTINEL.toString('latin1'), AUDIO_DOWN_SENTINEL.toString('base64')];
   assert.ok(allFrames.some((f) => f.includes(TRANSCRIPT_SENTINEL)), 'the sentinel transcript did reach a client, so its absence from the logs means something');
   const tokens = allFrames.flatMap((f) => (f.match(/"resumeToken":"([A-Za-z0-9_-]{43})"/) ?? []).slice(1));
   assert.ok(tokens.length >= 3, 'resume tokens were issued');

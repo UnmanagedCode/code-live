@@ -287,7 +287,7 @@ A WebSocket for a thin audio client (a voice client: a Wear OS watch, a phone, a
 
 **Query:**
 - `model` (optional): an id from `GET api/models`, default `MODELS[0].id`. It is ignored on a successful resume.
-- `client` (optional): a label naming the client in the backend's log lines, e.g. `watch`. It must match `CLIENT_LABEL_RE` (`src/voiceProtocol.js`: 1–32 of `A–Z a–z 0–9 . _ -`), else the upgrade is refused `400`. It carries no authority: it does not select, resume or protect a session. A resume may send a different label; the session takes the latest.
+- `client` (optional): a label naming the client in the backend's log lines, e.g. `watch`. It must match `CLIENT_LABEL_RE` (`src/voiceProtocol.js`: 1–32 of `A–Z a–z 0–9 . _ -`), else the upgrade is refused `400`; a repeated `client` param is refused `400` too, whatever its values. It carries no authority: it does not select, resume or protect a session. A resume may send a different label; the session takes the latest.
 
 No subprotocol, no compression. The server pings every 20 s (`pingIntervalMs`); a peer that misses a pong is dropped and can resume.
 
@@ -298,7 +298,7 @@ No subprotocol, no compression. The server pings every 20 s (`pingIntervalMs`); 
 | `401` | code-hub | missing or wrong Basic credentials |
 | `404` | backend, code-conductor | wrong path (`/api/watch` included); unknown plugin |
 | `403` | backend, code-conductor | an `Origin` header |
-| `400` | backend | a request target that does not parse; a `client` that fails `CLIENT_LABEL_RE` |
+| `400` | backend | a request target that does not parse; a `client` that fails `CLIENT_LABEL_RE`; more than one `client` param |
 | `400` / `426` | `ws` | malformed WebSocket handshake |
 | `503` | code-conductor | the backend is not running |
 
@@ -326,7 +326,7 @@ No subprotocol, no compression. The server pings every 20 s (`pingIntervalMs`); 
 | `{"type":"tool","phase":"start","id","name"}` | a [tool](#tools) is running |
 | `{"type":"tool","phase":"end","id","name","ok":<bool>[,"code"]}` | it finished; `code` is the [tool error code](#tool-results) when `ok` is false. No args or results are sent |
 | `{"type":"tool","phase":"cancelled","ids":[…]}` | Gemini cancelled those calls |
-| `{"type":"error","code","message"[,"retryAfterMs"]}` | always followed by a close. `code`: `NO_API_KEY`, `GEMINI_ERROR`, `UNKNOWN_MODEL` (from the token mint), `SESSION_LOST`, `INTERNAL_ERROR`, `RATE_LIMITED`. `RATE_LIMITED` and `INTERNAL_ERROR` come from the endpoint, not the Live session, and both `message`s are fixed text; only `RATE_LIMITED` carries `retryAfterMs` (integer ms; see the connection-rate cap). For every other code `message` is the key-scrubbed detail the Live client surfaced (the token-mint error or the Live close) |
+| `{"type":"error","code","message"[,"retryAfterMs"]}` | always followed by a close. `code`: `NO_API_KEY`, `GEMINI_ERROR`, `UNKNOWN_MODEL` (from the token mint), `SESSION_LOST`, `INTERNAL_ERROR`, `RATE_LIMITED`. `RATE_LIMITED` and `INTERNAL_ERROR` come from the endpoint, not the Live session, and both `message`s are fixed text; only `RATE_LIMITED` carries `retryAfterMs` (integer ms; see the connection-rate cap). For every other code `message` is the detail the Live client surfaced. For `NO_API_KEY`, `GEMINI_ERROR` and `UNKNOWN_MODEL` (and a failed resume, which wraps a mint error) it is the token-mint error, built by `src/gemini.js` with the API key scrubbed out. For a Live close it is built from Gemini's close code and reason (`Gemini closed the connection (<code>: <reason>)`); that path has no scrubbing, since the Live connection holds only the ephemeral token and never the key |
 
 A client ignores unknown `type` values.
 
@@ -337,6 +337,7 @@ A client ignores unknown `type` values.
 - **No chunk is marked final.** Gemini gives transcription no final marker. A caption is open from its first chunk until the next `turn_complete`, `interrupted`, `state` or `ready` frame, each of which closes **both** captions; the next chunk of a role then opens a new one. Within one Gemini message the endpoint sends the transcript chunks before the `interrupted` or `turn_complete` it carries.
 - **Late user chunks.** A `user` chunk that arrives after the closing `turn_complete` opens a new caption, which the next closer ends.
 - **Live only.** Transcripts are never queued, stored or replayed: a chunk produced while no socket is attached is lost, and a resumed session does not resend the earlier turns.
+- **Everything Gemini says aloud is captioned.** `model` captions include the spoken conductor updates (and the drop note) as well as replies to the user, so a `model` caption does not always answer something the user said.
 - **Best effort.** A spoken turn may have no transcript, or one that differs from the audio.
 - **After a local interrupt** (see Echo), the server keeps sending that turn's `model` chunks until its `turn_complete`, since it is not told. A client that hides the cut-off reply drops `model` chunks until the next closer.
 
