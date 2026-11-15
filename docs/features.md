@@ -128,5 +128,5 @@ A watch (Wear OS) can start a full voice session with one tap, through the backe
 - **A dropped connection resumes within 2 minutes.** The watch reconnects with its resume token and the session is reopened with the stored resumption handle (`ready.resumed` reports it). After 2 minutes, or after the user hangs up, the next connection starts a new conversation.
 - **Updates made while the watch was away are spoken after it reconnects:** the 10 newest, in order, preceded by a spoken note when older ones were dropped.
 - **Page and watch together:** both speak every announcement, and the watch conversation does not appear in the page's transcript.
-- **Use earbuds:** the server does no echo handling, so speaker audio that leaks into the microphone can make Gemini interrupt itself.
+- **Echo:** the server does no echo handling. On the watch's built-in speaker the watch mutes its microphone while Gemini speaks and interrupting is a tap on the screen; with earbuds the microphone stays open and speaking interrupts Gemini. Wire details: [protocol](protocol.md#watch-bridge-apiwatch).
 

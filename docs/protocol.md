@@ -363,5 +363,7 @@ A watch ignores unknown `type` values.
 - **Shutdown:** the server closes every watch socket with `1001`, and terminates a socket whose peer has not finished closing after `CLOSE_GRACE_MS` (2 s).
 - **Pings and compression:** a client-initiated ping is answered with a pong, and a `permessage-deflate` offer is declined (nothing is negotiated). Both are harmless.
 - **Conductor updates** use `formatAnnouncement` (the text the page injects; see [Live socket](#live-socket)). Spoken at once while live; otherwise (connecting, reconnecting, detached) queued, at most `MAX_QUEUED_ANNOUNCEMENTS` (10) newest. On the next `live`, the bridge sends `DROPPED_MARKER(n)` first when older ones were dropped (it starts with `code-live notice:` so it cannot pose as a conductor and asks only for reads), then the queue in order.
-- **Echo:** the server does no echo handling. The watch captures with `VOICE_COMMUNICATION` and an echo canceller where available; barge-in is Gemini's own activity detection.
+- **Echo:** the server does no echo handling and the protocol has no echo or barge-in message.
+  - **Built-in speaker:** the watch mutes its microphone while Gemini's audio plays and for a short tail after playback drains. It keeps sending silence frames at the normal cadence, so the server sees an unbroken audio stream. The user interrupts with a local action on the watch, which flushes playback, drops the rest of that turn's audio and reopens the microphone; the server is not told.
+  - **Headset or earbuds:** the microphone stays open, and a spoken barge-in is Gemini's own activity detection, answered by an `interrupted` frame.
 - **Never logged:** the request URL, headers (`Authorization` included) and the token. Log lines are fixed strings and close codes.
