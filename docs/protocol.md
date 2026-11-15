@@ -320,7 +320,7 @@ A WebSocket for a thin audio client (the Wear OS watch). The backend holds the G
 | `{"type":"tool","phase":"start","id","name"}` | a [tool](#tools) is running |
 | `{"type":"tool","phase":"end","id","name","ok":<bool>[,"code"]}` | it finished; `code` is the [tool error code](#tool-results) when `ok` is false. No args or results are sent |
 | `{"type":"tool","phase":"cancelled","ids":[…]}` | Gemini cancelled those calls |
-| `{"type":"error","code","message"[,"retryAfterMs"]}` | always followed by a close. `code`: `NO_API_KEY`, `GEMINI_ERROR`, `UNKNOWN_MODEL` (from the token mint), `SESSION_LOST`, `INTERNAL_ERROR`, `RATE_LIMITED`. `RATE_LIMITED` is the one code the Live session does not produce: its `message` is fixed text, and only it carries `retryAfterMs` (integer ms; see the connection-rate cap). For every other code `message` is the Live client's detail, key-scrubbed |
+| `{"type":"error","code","message"[,"retryAfterMs"]}` | always followed by a close. `code`: `NO_API_KEY`, `GEMINI_ERROR`, `UNKNOWN_MODEL` (from the token mint), `SESSION_LOST`, `INTERNAL_ERROR`, `RATE_LIMITED`. `RATE_LIMITED` and `INTERNAL_ERROR` come from the bridge, not the Live session, and both `message`s are fixed text; only `RATE_LIMITED` carries `retryAfterMs` (integer ms; see the connection-rate cap). For every other code `message` is the key-scrubbed detail the Live client surfaced (the token-mint error or the Live close) |
 
 A watch ignores unknown `type` values.
 

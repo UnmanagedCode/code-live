@@ -880,7 +880,7 @@ test('retryAfterMs is measured from the oldest attempt and rounds up', async (t)
 test('a fractional remainder of the window reports 1 ms and is still refused', async (t) => {
   const { connect, clock } = await setup(t);
   for (let i = 0; i < 10; i++) await connect().ready();
-  clock.t = 1000 + 59999.5;
+  clock.t = 1000 + 59999.6; // 0.4 ms left: rounding to nearest would give 0 and admit the attempt
   const refused = connect();
   assert.equal((await refused.nextJson('error')).retryAfterMs, 1);
   assert.equal(await refused.closed, 4429);
