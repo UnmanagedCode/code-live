@@ -1,5 +1,5 @@
-// The watch session. The backend holds the Gemini Live session (the page's own
-// client, createLiveSession, run server-side); the watch is a thin audio pipe
+// The voice session. The backend holds the Gemini Live session (the page's own
+// client, createLiveSession, run server-side); the voice client is a thin audio pipe
 // over one WebSocket. At most one session exists per process:
 //   none -> attached (socket + Live session) <-> detached (no socket, no Gemini
 //   connection, resume handle and announcement queue kept) -> none.
@@ -7,13 +7,13 @@
 import { randomBytes as nodeRandomBytes, timingSafeEqual } from 'node:crypto';
 import { createLiveSession } from '../frontend/src/lib/liveSession.js';
 import { formatAnnouncement } from '../frontend/src/lib/announcements.js';
-import { audioFrameToBase64, CLOSE, INPUT_RATE, OUTPUT_RATE } from './watchProtocol.js';
+import { audioFrameToBase64, CLOSE, INPUT_RATE, OUTPUT_RATE, TEXT_FRAME_REASON } from './voiceProtocol.js';
 
 export const RESUME_GRACE_MS = 120000;
-// Inbound watch audio is held to real time (PCM16 mono at 16 kHz) plus a burst; the excess is dropped.
+// Inbound client audio is held to real time (PCM16 mono at 16 kHz) plus a burst; the excess is dropped.
 export const AUDIO_BYTES_PER_SEC = 32000;
 export const AUDIO_BURST_BYTES = 64000;
-// Bytes the Gemini socket may hold unsent before the watch is detached (resumable).
+// Bytes the Gemini socket may hold unsent before the client is detached (resumable).
 export const MAX_UPSTREAM_BUFFERED_BYTES = 1024 * 1024;
 // Connection attempts (fresh or resume; each mints a Gemini token) allowed per sliding window.
 export const MAX_CONNECTS = 10;
@@ -21,19 +21,19 @@ export const CONNECT_WINDOW_MS = 60000;
 export const MAX_QUEUED_ANNOUNCEMENTS = 10;
 // Spoken after a reconnect when older updates were dropped. It must not start with the
 // conductor-update prefix (it is not a conductor), and asks only for reads.
-export const DROPPED_MARKER = (n) => `code-live notice: ${n} earlier conductor update(s) were dropped while the watch was disconnected. Tell the user, and offer to read their conductors' newest messages.`;
+export const DROPPED_MARKER = (n) => `code-live notice: ${n} earlier conductor update(s) were dropped while the voice client was disconnected. Tell the user, and offer to read their conductors' newest messages.`;
 
 const MINT_CODES = new Set(['NO_API_KEY', 'GEMINI_ERROR', 'UNKNOWN_MODEL']);
 const defaultTimers = { setTimeout: (...a) => setTimeout(...a), clearTimeout: (t) => clearTimeout(t) };
 const defaultNow = () => performance.now();
 const defaultLog = (line) => console.log(`code-live: ${line}`);
 
-export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers = defaultTimers, randomBytes = nodeRandomBytes, log = defaultLog, resumeGraceMs = RESUME_GRACE_MS, maxQueued = MAX_QUEUED_ANNOUNCEMENTS, maxUpstreamBuffered = MAX_UPSTREAM_BUFFERED_BYTES, now = defaultNow }) {
+export function createVoiceBridge({ mintToken, callTool, WebSocketImpl, timers = defaultTimers, randomBytes = nodeRandomBytes, log = defaultLog, resumeGraceMs = RESUME_GRACE_MS, maxQueued = MAX_QUEUED_ANNOUNCEMENTS, maxUpstreamBuffered = MAX_UPSTREAM_BUFFERED_BYTES, now = defaultNow }) {
   const connects = []; // times of recent connection attempts (finite readings only)
   let lastFinite = 0;
   // The clock, except that a non-finite reading is replaced by the last finite one, so the attempt list is never poisoned.
   const finiteNow = () => { const t = now(); if (Number.isFinite(t)) lastFinite = t; return lastFinite; };
-  let sess = null; // { token, model, handle, queue, dropped, grace, att, live, lastMintCode }
+  let sess = null; // { token, model, client, handle, queue, dropped, grace, att, live, lastMintCode }
 
   const newToken = () => randomBytes(32).toString('base64url');
   const tokensEqual = (a, b) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -45,7 +45,10 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
     s.grace = null;
   }
 
-  const noteDrops = (att) => { if (att?.audioDropped) log(`watch: dropped ${att.audioDropped} audio frame(s) over the real-time rate`); };
+  // Log lines name the client when it sent a label (the label passed CLIENT_LABEL_RE).
+  const tag = (s) => (s.client ? ` (client ${s.client})` : '');
+
+  const noteDrops = (s, att) => { if (att?.audioDropped) log(`voice: dropped ${att.audioDropped} audio frame(s) over the real-time rate${tag(s)}`); };
 
   // 0 when the attempt is allowed (and counted); else the ms until the oldest counted attempt leaves the window.
   function connectDelay() {
@@ -71,19 +74,19 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
     clearGrace(s);
     const att = s.att;
     s.att = null;
-    noteDrops(att);
+    noteDrops(s, att);
     if (att && !att.dead) {
       att.dead = true;
       att.ws.close(closeCode, reason);
     }
     releaseLive(s);
     s.queue = [];
-    log('watch: session ended');
+    log(`voice: session ended${tag(s)}`);
   }
 
   function detach(s, code) {
-    log(`watch: socket lost (code ${code})`);
-    noteDrops(s.att);
+    log(`voice: socket lost (code ${code})${tag(s)}`);
+    noteDrops(s, s.att);
     s.att = null;
     releaseLive(s);
     s.grace = timers.setTimeout(() => {
@@ -98,7 +101,7 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
     if (s.queue.length > maxQueued) { s.queue.shift(); s.dropped++; }
   }
 
-  // Speaks what piled up while the watch was away: the drop note first, then the updates in order.
+  // Speaks what piled up while the client was away: the drop note first, then the updates in order.
   function flush(s) {
     const live = s.live;
     if (!live || live.state !== 'live') return;
@@ -121,6 +124,10 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
       case 'audio':
         if (!att.speaking) { att.speaking = true; sendJson(ws, { type: 'speaking' }); }
         sendBinary(ws, Buffer.from(ev.data, 'base64'));
+        break;
+      case 'input_transcript':
+      case 'output_transcript':
+        if (typeof ev.text === 'string' && ev.text !== '') sendJson(ws, { type: 'transcript', role: ev.type === 'input_transcript' ? 'user' : 'model', text: ev.text });
         break;
       case 'interrupted':
         att.speaking = false;
@@ -193,17 +200,17 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
     if (live.state !== 'live') { fail(s, att, att.lastDetail); return; }
     s.token = newToken();
     att.ready = true;
-    log(resumed ? 'watch: session resumed' : 'watch: session started');
+    log(`voice: session ${resumed ? 'resumed' : 'started'}${tag(s)}`);
     sendJson(att.ws, { type: 'ready', resumeToken: s.token, model: s.model, resumed, inputRate: INPUT_RATE, outputRate: OUTPUT_RATE });
     flush(s);
   }
 
   return {
-    // `request` is parseWatchRequest's {model, resumeToken}.
-    attach(ws, { model, resumeToken }) {
+    // `request` is parseVoiceRequest's {model, resumeToken, client}.
+    attach(ws, { model, resumeToken, client }) {
       const retryAfterMs = connectDelay();
       if (retryAfterMs > 0) { // before anything else: the session and its token stay as they were
-        log('watch: refused a connection (rate limit)');
+        log(`voice: refused a connection (rate limit)${client ? ` (client ${client})` : ''}`);
         ws.on('error', () => {});
         sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Too many connection attempts; wait and retry.', retryAfterMs });
         ws.close(CLOSE.RATE_LIMITED, 'RATE_LIMITED');
@@ -220,9 +227,10 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
           s.att = null;
         }
         releaseLive(s);
+        s.client = client;
       } else {
         if (sess) end(sess, CLOSE.SUPERSEDED, 'SUPERSEDED');
-        s = sess = { token: newToken(), model, handle: null, queue: [], dropped: 0, grace: null, att: null, live: null, lastMintCode: null };
+        s = sess = { token: newToken(), model, client, handle: null, queue: [], dropped: 0, grace: null, att: null, live: null, lastMintCode: null };
       }
       const att = { ws, ready: false, dead: false, speaking: false, lastDetail: undefined, tokens: AUDIO_BURST_BYTES, refilled: now(), audioDropped: 0 };
       s.att = att;
@@ -230,7 +238,7 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
       ws.on('message', (data, isBinary) => {
         if (att.dead) return;
         const b64 = isBinary ? audioFrameToBase64(data) : null;
-        if (b64 === null) { end(s, isBinary ? CLOSE.INVALID_PAYLOAD : CLOSE.UNSUPPORTED_DATA, isBinary ? 'bad audio frame' : 'text frame'); return; }
+        if (b64 === null) { end(s, isBinary ? CLOSE.INVALID_PAYLOAD : CLOSE.UNSUPPORTED_DATA, isBinary ? 'bad audio frame' : TEXT_FRAME_REASON); return; }
         if (!att.ready || !s.live) return;
         const t = now();
         // A backwards or non-finite clock reading (or baseline) adds nothing, so a bad clock cannot lift the bound.
@@ -238,13 +246,13 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
         att.tokens = Math.min(AUDIO_BURST_BYTES, att.tokens + (elapsed * AUDIO_BYTES_PER_SEC) / 1000);
         if (Number.isFinite(t)) att.refilled = t;
         if (data.length > att.tokens) { // audio is droppable
-          if (att.audioDropped++ === 0) log('watch: audio over the real-time rate is being dropped');
+          if (att.audioDropped++ === 0) log(`voice: audio over the real-time rate is being dropped${tag(s)}`);
           return;
         }
         att.tokens -= data.length;
         s.live.sendAudio(b64);
         if (s.live.bufferedAmount > maxUpstreamBuffered) {
-          log('watch: Gemini is not keeping up with the audio');
+          log(`voice: Gemini is not keeping up with the audio${tag(s)}`);
           att.dead = true;
           ws.close(CLOSE.UPSTREAM_STALLED, 'UPSTREAM_STALLED');
           detach(s, CLOSE.UPSTREAM_STALLED);
@@ -262,7 +270,7 @@ export function createWatchBridge({ mintToken, callTool, WebSocketImpl, timers =
       });
 
       start(s, att, resume ? s.handle : null).catch((e) => {
-        log(`watch: internal error (${e?.code ?? 'no code'})`);
+        log(`voice: internal error (${e?.code ?? 'no code'})${tag(s)}`);
         if (att.dead) return;
         sendJson(ws, { type: 'error', code: 'INTERNAL_ERROR', message: 'internal error' });
         end(s, CLOSE.INTERNAL, 'internal error');
