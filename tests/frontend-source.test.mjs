@@ -90,7 +90,7 @@ test('nothing stops when the page is hidden: no visibility or page-hide handling
 
 test('index.html: host URLs first, then theme-init.js, no inline code, every other reference relative and existing', () => {
   assert.deepEqual(headAssets(html), [...HOST_URLS, 'theme-init.js', './src/main.tsx']);
-  assert.match(html, /<script src="\/pluginBridge\.js" vite-ignore><\/script>/, 'the bridge is a blocking classic script');
+  assert.match(html, /<script src="\.\.\/\.\.\/pluginBridge\.js" vite-ignore><\/script>/, 'the bridge is a blocking classic script');
   for (const m of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) {
     assert.match(m[0], /\bsrc="/, 'scripts are external');
     assert.equal(m[1].trim(), '', 'no inline script body');
@@ -104,6 +104,15 @@ test('index.html: host URLs first, then theme-init.js, no inline code, every oth
     const at = ref === 'theme-init.js' ? path.join(FRONTEND, 'public', ref) : path.join(FRONTEND, ref);
     assert.ok(existsSync(at), `${ref} exists`);
   }
+});
+
+test('the host links reach the host root from the plugin page under any URL prefix', () => {
+  // cc can serve itself under a prefix, so the page sits at <prefix>/plugins/<id>/ and the host files at <prefix>/.
+  const page = 'https://cc.example/p/q/plugins/code-live/';
+  assert.deepEqual(HOST_URLS.map((u) => new URL(u, page).href), [
+    'https://cc.example/p/q/pluginBridge.js',
+    'https://cc.example/p/q/pluginTheme.css',
+  ]);
 });
 
 test('no toasts, and components/ui holds only the copied components the page uses', () => {

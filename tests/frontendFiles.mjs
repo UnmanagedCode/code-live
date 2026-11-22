@@ -36,4 +36,5 @@ export const headAssets = (html) => headTags(html)
   .filter((t) => t.tag === 'script' || (t.tag === 'link' && /rel="stylesheet"/.test(t.attrs)))
   .map((t) => t.attrs.match(/(?:src|href)="([^"]+)"/)[1]);
 
-export const HOST_URLS = ['/pluginBridge.js', '/pluginTheme.css'];
+// The page is served only at /plugins/<id>/, so its links to the host climb two levels to the host root.
+export const HOST_URLS = ['../../pluginBridge.js', '../../pluginTheme.css'];

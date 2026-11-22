@@ -91,5 +91,5 @@ test('the server serves the built page and its assets', async (t) => {
     assert.equal(a.headers.get('content-security-policy'), csp, u);
     assert.equal(a.headers.get('x-content-type-options'), 'nosniff', u);
   }
-  for (const u of HOST_URLS) assert.equal((await req(`${app.url}${u}`)).status, 404, `${u} 404s standalone`);
+  for (const u of HOST_URLS) assert.equal((await req(new URL(u, `${app.url}/`).href)).status, 404, `${u} 404s standalone`);
 });
