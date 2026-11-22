@@ -132,7 +132,7 @@ The backend exits with an error if `CONDUCTOR_PLUGIN_DATA_DIR` (absolute) or `CO
 - The host API has no auth, and the same-origin plugin iframe could drive all of code-conductor. The mitigations are rendering model output only as React text (no markup, attributes or links built from it) and a strict CSP with no `'unsafe-inline'`.
 - **The UI build needs the devDependencies and Node ≥ 22.12.** Under `NODE_ENV=production` or `npm_config_omit=dev` (inherited by the Library's install hook from code-conductor's environment), `vite` is not installed and `prepare` fails; the page then answers `503 UI not built — run npm install` until a build succeeds.
 - **A rebuild while the backend runs is served only after a restart** (the file list is read at startup). code-conductor's Update restarts it.
-- **Standalone (outside code-conductor) the page uses the system font** and follows the OS colour scheme: the Geist fonts and the live theme come from code-conductor's `/pluginTheme.css`, which 404s standalone.
+- **Standalone (outside code-conductor) the page uses the system font** and follows the OS colour scheme: the Geist fonts and the live theme come from code-conductor's `pluginTheme.css`, which 404s standalone.
 - Every open Code Live tab injects each announcement into its own Gemini session, so two live tabs speak it twice.
 - Only **live** conductor sessions (those in `GET /api/instances`) are listed or addressable.
 - **A conductor is announced only after code-live acts on it, and stops only when it ends.** Listing or reading never starts announcing it, and there is no tool to stop announcing a live one. After an upgrade from a single-target `state.json`, nothing is announced until a conductor is acted on again.
