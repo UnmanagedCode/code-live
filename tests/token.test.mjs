@@ -25,7 +25,7 @@ async function setup(t, { key = true } = {}) {
 const mint = (app, body) => req(`${app.url}/api/token`, { method: 'POST', body });
 
 test('the catalog is exactly the four pinned models', () => {
-  assert.deepEqual(MODELS.map((m) => m.id), ['gemini-3.8-live', 'gemini-4-live', 'gemini-3.8-live-extended-thinking', 'gemini-3.1-flash-live-preview']);
+  assert.deepEqual(MODELS.map((m) => m.id), ['gemini-4-live', 'gemini-3.8-live', 'gemini-3.8-live-extended-thinking', 'gemini-3.1-flash-live-preview']);
 });
 
 test('GET /api/models lists id, label and any hint', async (t) => {
@@ -33,8 +33,8 @@ test('GET /api/models lists id, label and any hint', async (t) => {
   const r = await req(`${app.url}/api/models`);
   assert.deepEqual(r.json, {
     models: [
-      { id: 'gemini-3.8-live', label: 'Gemini 3.8 Live' },
       { id: 'gemini-4-live', label: 'Gemini 4 Live' },
+      { id: 'gemini-3.8-live', label: 'Gemini 3.8 Live' },
       { id: 'gemini-3.8-live-extended-thinking', label: 'Gemini 3.8 Live Extended Thinking', hint: 'tool calls usually fail' },
       { id: 'gemini-3.1-flash-live-preview', label: 'Gemini 3.1 Flash Live Preview' },
     ],
