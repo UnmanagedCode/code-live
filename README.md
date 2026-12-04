@@ -52,8 +52,8 @@ The key:
 
 | id | label | setup requirements |
 |---|---|---|
-| `gemini-3.8-live` | Gemini 3.8 Live | none |
 | `gemini-4-live` | Gemini 4 Live | none |
+| `gemini-3.8-live` | Gemini 3.8 Live | none |
 | `gemini-3.8-live-extended-thinking` | Gemini 3.8 Live Extended Thinking | `thinkingConfig.thinkingLevel: "low"`; every function `behavior: "NON_BLOCKING"`. Tool calls usually fail (see known limitations) |
 | `gemini-3.1-flash-live-preview` | Gemini 3.1 Flash Live Preview | none |
 
