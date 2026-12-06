@@ -2,7 +2,7 @@
 
 A **voice console for code-conductor**. You talk to Gemini Live in the browser, and Gemini drives your code-conductor **conductor** sessions through function-calling tools. When a conductor it is working with finishes a turn, the reply is pushed into the Gemini session and Gemini speaks it unprompted.
 
-It is a code-conductor plugin: the host starts its backend and shows its page under **Code Live** in the nav.
+It is a code-conductor plugin: the host starts its backend and shows its page under **Live** in the nav.
 
 ## What it does
 
@@ -31,7 +31,7 @@ curl -X POST $CC/api/plugins/code-live/enable
 curl -X POST $CC/api/plugins/code-live/version -H 'content-type: application/json' -d '{"type":"main"}'
 ```
 
-The UI equivalent is **Settings → Plugins → Rescan / Enable**. Then open **Code Live** in cc's nav.
+The UI equivalent is **Settings → Plugins → Rescan / Enable**. Then open **Live** in cc's nav.
 
 ## Configure
 
