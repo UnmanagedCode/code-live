@@ -323,8 +323,20 @@ test('watch refuses more entries than the cap and keeps entry failures short', a
   assert.equal(host.requests.length, 0);
   const r = await callTool(app, 'watch_conductor_session', { sessions: ['nope'] });
   assert.equal(r.results[0].code, 'UNKNOWN_SESSION');
+  assert.equal(r.results[0].session, 'nope');
   assert.doesNotMatch(r.results[0].message, /Available/);
   assert.doesNotMatch(r.results[0].message, /cond-a/);
+  assert.doesNotMatch(r.results[0].message, /nope/);
+});
+
+// Invariant: the cap is an owner-fixed bar of 100; exactly that many entries are accepted.
+test('watch accepts exactly the cap of entries', async (t) => {
+  const { app } = await setup(t);
+  assert.equal(MAX_WATCH_SESSIONS, 100);
+  const r = await callTool(app, 'watch_conductor_session', { sessions: Array.from({ length: MAX_WATCH_SESSIONS }, (_, i) => `s${i}`) });
+  assert.equal(r.ok, true);
+  assert.equal(r.results.length, MAX_WATCH_SESSIONS);
+  assert.ok(r.results.every((x) => x.code === 'UNKNOWN_SESSION'));
 });
 
 // Invariant: one conductor named several ways is watched and reported once.

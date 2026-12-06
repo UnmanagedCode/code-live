@@ -50,8 +50,8 @@ export function createAnnouncer({ api, link, state, publish }) {
   // settled conductor, so a hint is a full reconcile only for a new turn end.
   const settledTurns = new Map();
   // Per conductor, the highest turn seq announced (a turn, or the turn an ask
-  // ended), kept in memory and across a prune: a lowered cursor never
-  // re-announces what was announced already.
+  // ended) since its current baseline, so a lowered cursor never re-announces
+  // what that window announced. A new baseline or a prune clears it.
   const announcedTurns = new Map();
   // Conductors whose row had no usable liveTurnEnds, logged once each.
   const uncounted = new Set();
@@ -80,6 +80,7 @@ export function createAnnouncer({ api, link, state, publish }) {
   async function unwatch(id) {
     probed.delete(id);
     settledTurns.delete(id);
+    announcedTurns.delete(id);
     uncounted.delete(id);
     const { watched } = state.get();
     if (!Object.hasOwn(watched, id)) return;
@@ -268,6 +269,7 @@ export function createAnnouncer({ api, link, state, publish }) {
     }
     probed.delete(id);
     settledTurns.delete(id);
+    announcedTurns.delete(id);
     const { watched } = state.get();
     await state.update({ watched: { ...watched, [id]: { lastHandledTurnSeq: handled, lastHandledMsgId: msgId, lastHandledAskId: askHandled } } });
     return askHandled;
@@ -353,21 +355,22 @@ export function createAnnouncer({ api, link, state, publish }) {
     // `includeHeldTurn` for a caller that finds the conductor held after the
     // baseline: it lowers the turn cursor this watch wrote to -1, so the held
     // turn is announced once the conductor settles. It is a no-op once the
-    // conductor was pruned, its turn cursor moved (a replay patch), or a turn at
-    // or above the baseline's was announced (`announcedTurns`, which an ask
-    // announcement feeds with its own turn); other ask-field writes do not cancel it.
+    // conductor was pruned, a replay patch moved its turn cursor, or a turn at or
+    // above the baseline's was announced since the baseline (`announcedTurns`,
+    // which an ask announcement feeds with its own turn); other ask-field writes
+    // do not cancel it.
     watch: (id, { seq } = {}) => serialize(async () => {
       if (cursorOf(id)) return null;
       await addCursor(id, { seq });
       const c = cursorOf(id);
-      return c && { seq: c.lastHandledTurnSeq, msgId: c.lastHandledMsgId };
+      return c && { seq: c.lastHandledTurnSeq };
     }).then((written) => {
       if (!written) return null;
       announcer.reconcileLogged({ rows: true });
       return async () => {
         const lowered = await serialize(async () => {
           const cur = cursorOf(id);
-          if (!cur || cur.lastHandledTurnSeq !== written.seq || cur.lastHandledMsgId !== written.msgId) return false;
+          if (!cur || cur.lastHandledTurnSeq !== written.seq) return false;
           if ((announcedTurns.get(id) ?? -Infinity) >= written.seq) return false;
           settledTurns.delete(id);
           await patchCursor(id, { lastHandledTurnSeq: -1, lastHandledMsgId: null });

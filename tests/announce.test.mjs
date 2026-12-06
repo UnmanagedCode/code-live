@@ -1463,17 +1463,58 @@ test('a stale older ask announced for a conductor that settled then turned held 
   assert.equal(got[1].text, 'later held turn');
 });
 
-// Invariant: a holdAsk and its undo between the baseline and the lowering leave the lowering in force.
+// Invariant: a holdAsk and undo between the baseline and the lowering leave the lowering in force.
 test('a holdAsk and undo between the baseline and the lowering do not cancel it', async (t) => {
   const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-a': [reply('old'), { kind: 'turn_end' }] } });
-  host.setRow('cond-a', { status: 'turn', displayStatus: 'turn' });
+  host.setRow('cond-a', { status: 'turn', displayStatus: 'turn', awaitingUser: 'question', awaitingUserSource: 'tool' });
+  host.addEvent('cond-a', { kind: 'user_question', toolUseId: 'tu9', questions: QUESTIONS });
   const include = await app.deps.announcer.watch('cond-a');
   const undo = await app.deps.announcer.holdAsk('cond-a', 'question');
+  assert.notEqual(cursor(app).lastHandledAskId, null, 'the hold wrote the ask field');
   await undo();
   await include();
   assert.equal(cursor(app).lastHandledTurnSeq, -1);
   assert.equal(cursor(app).lastHandledMsgId, null);
   await drain(app, sse);
+});
+
+// Invariant: the announced-turn marker covers one baseline, so seqs announced before a prune and renumber never suppress a new held turn.
+test('a held turn after a prune and a renumbered ring is announced although higher seqs were announced before', async (t) => {
+  const { host, app, sse } = await setup(t);
+  const row = { ...host.state.instances.find((i) => i.id === 'cond-a') };
+  streamTurn(host, 'r1', 'first');
+  streamTurn(host, 'r2', 'second');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 2, lastResponseAt: 10 });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['second']);
+  host.state.instances = host.state.instances.filter((i) => i.id !== 'cond-a');
+  await app.deps.announcer.reconcileRows();
+  assert.equal(cursor(app), undefined, 'pruned');
+  // The ring is renumbered: the new turn ends at a seq below everything announced.
+  host.state.instances.push({ ...row, status: 'idle', displayStatus: 'idle', liveTurnEnds: 1, awaitingWake: true });
+  host.state.events['cond-a'] = [
+    { kind: 'message_start', msgId: 'n1', _seq: 1 },
+    { kind: 'assistant_message', msgId: 'n1', blockIdx: 0, message: { content: [{ type: 'text', text: 'renumbered' }] }, _seq: 2 },
+    { kind: 'turn_end', isError: false, stopReason: 'end_turn', _seq: 3 },
+  ];
+  const include = await app.deps.announcer.watch('cond-a');
+  await include();
+  assert.equal(cursor(app).lastHandledTurnSeq, -1, 'the lowering ran');
+  host.setRow('cond-a', { awaitingWake: false });
+  await app.deps.announcer.reconcileRows();
+  await settle(app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['second', 'renumbered']);
+});
+
+// Invariant: a conductor pruned between the baseline and the lowering is not revived and nothing is announced.
+test('the held-turn lowering resolves without effect for a conductor pruned since the baseline', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-a': [reply('old'), { kind: 'turn_end' }] } });
+  const include = await app.deps.announcer.watch('cond-a');
+  host.state.instances = host.state.instances.filter((i) => i.id !== 'cond-a');
+  await app.deps.announcer.reconcileRows();
+  await include();
+  assert.equal(cursor(app), undefined);
+  assert.deepEqual(await drain(app, sse), []);
 });
 
 // Invariant: a replay patch (the turn cursor moves, its msgId is kept) between the baseline and the lowering cancels it, so the replayed turn is not announced.
