@@ -177,23 +177,25 @@ test('watch reports the status read after the baseline', async (t) => {
   assert.doesNotMatch(r.note, /still working/);
 });
 
-// Invariant: a turn that ends into a held state between the lookup and the baseline may have been marked handled, so the result never promises an announcement and points to read_conductor_messages.
-test('watch does not promise an announcement when the conductor became held after the lookup', async (t) => {
-  const { host, app } = await setup(t, { events: { 'cond-b': [text('old'), { kind: 'turn_end' }] } });
-  let once = true;
-  host.onEvents((id) => {
-    if (id !== 'cond-b' || !once) return;
-    once = false;
-    host.finishTurn('cond-b', 'ended into a worker wait', { frames: false, row: { awaitingWake: true } });
+// Invariant: a turn that ends into a held state between the lookup and the baseline may have been marked handled, so the result never promises an announcement and points to read_conductor_messages, whatever keeps the conductor busy.
+for (const [field, busy, label] of [['awaitingWake', true, 'on a worker'], ['waitingOnJob', true, 'on a job'], ['displayStatus', 'running', 'running']]) {
+  test(`watch does not promise an announcement when the conductor became held (${field}) after the lookup`, async (t) => {
+    const { host, app } = await setup(t, { events: { 'cond-b': [text('old'), { kind: 'turn_end' }] } });
+    let once = true;
+    host.onEvents((id) => {
+      if (id !== 'cond-b' || !once) return;
+      once = false;
+      host.finishTurn('cond-b', 'ended into a busy wait', { frames: false, row: { [field]: busy } });
+    });
+    const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
+    assert.equal(r.ok, true);
+    assert.equal(r.status, label);
+    assert.match(r.note, /may have just finished/);
+    assert.match(r.note, /may not be announced/);
+    assert.match(r.note, /read_conductor_messages/);
+    assert.doesNotMatch(r.note, /will be announced when it finishes/);
   });
-  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
-  assert.equal(r.ok, true);
-  assert.equal(r.status, 'on a worker');
-  assert.match(r.note, /just finished/);
-  assert.match(r.note, /may not be announced/);
-  assert.match(r.note, /read_conductor_messages/);
-  assert.doesNotMatch(r.note, /will be announced when it finishes/);
-});
+}
 
 // Invariant: only a conductor that is working (running, on a worker, on a job) is told its reply will be announced; any other host status gets a neutral note.
 test('watch gives a neutral note for a status that is neither working nor idle', async (t) => {
@@ -210,7 +212,20 @@ test('watch gives a neutral note for a status that is neither working nor idle',
   assert.match((await callTool(app, 'watch_conductor_session', { session: 'cond-a' })).note, /still working/);
 });
 
-// Invariant: a conductor that disappears after the watch was persisted does not turn the call into a failure; the result falls back to the status of the row it resolved first.
+// Invariant: the fallback is narrow: a re-read that fails for any other reason propagates as a failed result, never a made-up success.
+test('watch propagates a re-read failure other than a vanished conductor', async (t) => {
+  const { app } = await setup(t);
+  const real = app.deps.announcer.watch.bind(app.deps.announcer);
+  t.mock.method(app.deps.announcer, 'watch', async (...args) => {
+    const out = await real(...args);
+    t.mock.method(app.deps.api, 'listInstances', async () => { throw Object.assign(new Error('host went away'), { code: 'HOST_UNAVAILABLE' }); });
+    return out;
+  });
+  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
+  assert.deepEqual([r.ok, r.code], [false, 'HOST_UNAVAILABLE']);
+});
+
+// Invariant: a conductor that disappears after the watch ran does not turn the call into a failure; the result keeps the first row's status but never promises an announcement.
 for (const [code, vanish] of [
   ['UNKNOWN_SESSION', (host) => { host.state.instances = host.state.instances.filter((i) => i.id !== 'cond-b'); }],
   ['NOT_A_CONDUCTOR', (host) => host.setRow('cond-b', { project: 'code-live' })],
@@ -227,7 +242,9 @@ for (const [code, vanish] of [
     assert.equal(r.ok, true);
     assert.equal(r.sessionId, 'cond-b');
     assert.equal(r.status, 'running');
-    assert.match(r.note, /still working/);
+    assert.match(r.note, /no longer listed/);
+    assert.match(r.note, /nothing will be announced/);
+    assert.doesNotMatch(r.note, /will be announced when it finishes|still working/);
     assert.equal(watch.mock.callCount(), 1, 'the watch had completed before the conductor vanished');
   });
 }

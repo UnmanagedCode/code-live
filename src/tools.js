@@ -21,7 +21,7 @@ export const DECLARATIONS = [
   },
   {
     name: 'watch_conductor_session',
-    description: "Start announcing the named conductor's replies without prompting or changing it. Only when the user asks to be told when a conductor finishes. A turn running now is announced when it finishes. The result's status says whether the conductor is working (running, on a worker, on a job) or idle.",
+    description: "Start announcing the named conductor's replies without prompting or changing it. Only when the user asks to be told when a conductor finishes. A turn running now is announced when it finishes. The result's note says whether the conductor is working, idle or in another state, and whether a finished turn must be read instead of waiting for an announcement; relay it.",
     parameters: { type: 'OBJECT', properties: { session: SESSION_PARAM }, required: ['session'] },
   },
   {
