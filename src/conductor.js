@@ -45,7 +45,9 @@ function describe(rows) {
 export function createConductorService({ api, link, announcer, hostMcp }) {
   // Resolves a session id or exact (case-insensitive) title to a conductor row
   // among the listed instances.
-  function match(all, session) {
+  // `brief` leaves the entry and the conductor list out of a failure, for the
+  // entries of a list call, whose total result must stay small.
+  function match(all, session, { brief = false } = {}) {
     const rows = all.filter(isConductor);
     if (all.some((i) => i.id === session && !isConductor(i))) {
       throw fail('NOT_A_CONDUCTOR', 'That session is a worker, not a conductor. Code Live only works with conductor sessions.');
@@ -55,8 +57,8 @@ export function createConductorService({ api, link, announcer, hostMcp }) {
     const wanted = session.toLowerCase();
     const byTitle = rows.filter((r) => summarize(r).title.toLowerCase() === wanted);
     if (byTitle.length === 1) return byTitle[0];
-    if (byTitle.length > 1) throw fail('AMBIGUOUS_SESSION', `Several conductor sessions match "${session}": ${describe(byTitle)}. Use the session id.`);
-    throw fail('UNKNOWN_SESSION', `No conductor session matches "${session}". Available: ${describe(rows)}.`);
+    if (byTitle.length > 1) throw fail('AMBIGUOUS_SESSION', brief ? 'Several conductor sessions have that title. Use the session id.' : `Several conductor sessions match "${session}": ${describe(byTitle)}. Use the session id.`);
+    throw fail('UNKNOWN_SESSION', brief ? 'No conductor session matches that entry; list_conductor_sessions lists them.' : `No conductor session matches "${session}". Available: ${describe(rows)}.`);
   }
 
   async function resolve(session) {
@@ -288,7 +290,7 @@ export function createConductorService({ api, link, announcer, hostMcp }) {
       for (const session of sessions) {
         let row;
         try {
-          row = match(all, session);
+          row = match(all, session, { brief: true });
         } catch (e) {
           results.push(entryFailure(session, e));
           continue;

@@ -1338,6 +1338,8 @@ for (const [field, busy, label] of [['awaitingWake', true, 'on a worker'], ['wai
     endDuringBaseline(host, () => host.finishTurn('cond-a', 'ended into a busy wait', { frames: false, row: { [field]: busy } }));
     const r = await watchOne(app, 'cond-a');
     assert.equal(r.status, label);
+    assert.equal(cursor(app).lastHandledTurnSeq, -1, 'the lowering ran');
+    assert.equal(cursor(app).lastHandledMsgId, null);
     await hint(host, app, sse);
     assert.deepEqual(announces(sse), []);
     host.setRow('cond-a', { [field]: field === 'displayStatus' ? 'idle' : false });
@@ -1400,12 +1402,14 @@ test('watching an already-announced conductor that becomes held after the lookup
   const real = app.deps.announcer.watch.bind(app.deps.announcer);
   t.mock.method(app.deps.announcer, 'watch', async (...args) => {
     const out = await real(...args);
+    assert.equal(out, null, 'cond-a was already announced');
     streamTurn(host, 'r1', 'already announced');
     host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, awaitingWake: true });
     await app.deps.announcer.reconcile();
     return out;
   });
   await watchOne(app, 'cond-a');
+  assert.notEqual(cursor(app).lastHandledTurnSeq, -1, 'the cursor was not lowered');
   host.setRow('cond-a', { awaitingWake: false });
   await hint(host, app, sse);
   await drain(app, sse);
@@ -1418,8 +1422,69 @@ test('a later entry of a multi-conductor watch gets the race fix too', async (t)
   endDuringBaseline(host, () => host.finishTurn('cond-a', 'held by a worker', { frames: false, row: { awaitingWake: true } }));
   const r = await callTool(app, 'watch_conductor_session', { sessions: ['cond-b', 'cond-a'] });
   assert.deepEqual(r.results.map((x) => x.sessionId), ['cond-b', 'cond-a']);
+  assert.equal(cursor(app).lastHandledTurnSeq, -1, 'the lowering ran');
+  assert.equal(cursor(app).lastHandledMsgId, null);
   host.setRow('cond-a', { awaitingWake: false });
   await hint(host, app, sse);
   await drain(app, sse);
   assert.deepEqual(announces(sse).map((a) => a.text), ['held by a worker']);
+});
+
+// Invariant: a write to the ask fields (an older ask announced, a hold and its undo) never cancels the lowering, so the held turn is still announced once it settles.
+test('a stale older ask announced during a mid-turn watch does not stop the held turn from being announced', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  const askEnd = host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'Old ask.', frames: false, row: heldAsk('question') });
+  endDuringBaseline(host, () => host.finishTurn('cond-a', 'later held turn', { frames: false, row: { awaitingWake: true } }));
+  const r = await watchOne(app, 'cond-a');
+  assert.equal(r.status, 'on a worker');
+  await hint(host, app, sse);
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  await drain(app, sse);
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => [a.turnSeq === askEnd._seq ? 'ask' : 'later', a.text.startsWith('Old ask.') || a.text === 'later held turn']), [['ask', true], ['later', true]]);
+});
+
+// Invariant: same, for a conductor that was settled at the lookup and is held by the time its first pass runs.
+test('a stale older ask announced for a conductor that settled then turned held does not stop the held turn', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  const askEnd = host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'Old ask.', frames: false, row: heldAsk('question') });
+  host.finishTurn('cond-a', 'later held turn', { frames: false, row: { awaitingWake: true } });
+  const include = await app.deps.announcer.watch('cond-a');
+  await include();
+  assert.equal(cursor(app).lastHandledTurnSeq, -1);
+  await hint(host, app, sse);
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  await drain(app, sse);
+  await hint(host, app, sse);
+  const got = announces(sse);
+  assert.deepEqual(got.map((a) => a.turnSeq === askEnd._seq), [true, false]);
+  assert.equal(got[1].text, 'later held turn');
+});
+
+// Invariant: a holdAsk and its undo between the baseline and the lowering leave the lowering in force.
+test('a holdAsk and undo between the baseline and the lowering do not cancel it', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-a': [reply('old'), { kind: 'turn_end' }] } });
+  host.setRow('cond-a', { status: 'turn', displayStatus: 'turn' });
+  const include = await app.deps.announcer.watch('cond-a');
+  const undo = await app.deps.announcer.holdAsk('cond-a', 'question');
+  await undo();
+  await include();
+  assert.equal(cursor(app).lastHandledTurnSeq, -1);
+  assert.equal(cursor(app).lastHandledMsgId, null);
+  await drain(app, sse);
+});
+
+// Invariant: a replay patch (the turn cursor moves, its msgId is kept) between the baseline and the lowering cancels it, so the replayed turn is not announced.
+test('the held-turn lowering is skipped when a replay patch moved the turn cursor since', async (t) => {
+  const { app } = await setup(t, { watch: [], events: { 'cond-a': [reply('old'), { kind: 'turn_end' }] } });
+  const include = await app.deps.announcer.watch('cond-a');
+  await app.deps.announcer.reconcileRows();
+  const before = cursor(app);
+  // A replay patch moves the turn seq and keeps the msgId.
+  await app.deps.state.update({ watched: { ...app.deps.state.get().watched, 'cond-a': { ...before, lastHandledTurnSeq: before.lastHandledTurnSeq + 5 } } });
+  await include();
+  assert.equal(cursor(app).lastHandledTurnSeq, before.lastHandledTurnSeq + 5, 'the moved cursor is left alone');
+  assert.equal(cursor(app).lastHandledMsgId, before.lastHandledMsgId);
 });

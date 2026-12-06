@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startFakeHost } from './fakes/fakeHost.mjs';
-import { DECLARATIONS } from '../src/tools.js';
+import { DECLARATIONS, MAX_WATCH_SESSIONS } from '../src/tools.js';
 import { PART_CHARS, MAX_TEXT } from '../src/hostEvents.js';
 import { startApp, callTool, req, CONDUCTOR_A, CONDUCTOR_B, WORKER } from './helpers.mjs';
 
@@ -284,16 +284,9 @@ test('watch_conductor_session declares sessions as a required array of strings',
   assert.match(params.properties.sessions.description, /list_conductor_sessions/);
 });
 
-// Invariant: the conductors are watched in the order given, resolved from one list read.
-test('watch adds every named conductor in one call, in order, with one shared lookup', async (t) => {
+// Invariant: the conductors are watched in the order given.
+test('watch adds every named conductor in one call, in order', async (t) => {
   const { host, app } = await setup(t);
-  const reads = instanceReads(host);
-  const real = app.deps.announcer.watch.bind(app.deps.announcer);
-  const readsAtWatch = [];
-  t.mock.method(app.deps.announcer, 'watch', async (...args) => {
-    readsAtWatch.push(instanceReads(host) - reads);
-    return real(...args);
-  });
   const r = await callTool(app, 'watch_conductor_session', { sessions: ['cond-b', 'Alpha plan'] });
   assert.equal(r.ok, true);
   assert.deepEqual(r.results.map((x) => [x.ok, x.sessionId, x.status]), [[true, 'cond-b', 'running'], [true, 'cond-a', 'idle']]);
@@ -301,7 +294,37 @@ test('watch adds every named conductor in one call, in order, with one shared lo
   assert.deepEqual(Object.keys(app.deps.state.get().watched), ['cond-b', 'cond-a']);
   assert.equal(host.prompts.length, 0);
   assert.equal(host.mcpCalls.length, 0);
-  assert.equal(readsAtWatch[0], 1, 'one list read resolves every entry before the first watch');
+});
+
+// Invariant: the entries are resolved from one list read, plus one re-read per watched conductor. The announcer is stubbed so it queues no passes that read the list.
+test('watch reads the instance list once for all entries and once more per conductor', async (t) => {
+  const { host, app } = await setup(t);
+  t.mock.method(app.deps.announcer, 'watch', async () => null);
+  const reads = instanceReads(host);
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['cond-b', 'Alpha plan'] });
+  assert.equal(r.results.length, 2);
+  assert.equal(instanceReads(host) - reads, 3);
+});
+
+// Invariant: entries that resolve to nothing cost the one shared list read and no more.
+test('watch reads the instance list once when no entry resolves', async (t) => {
+  const { host, app } = await setup(t);
+  const reads = instanceReads(host);
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['nope-1', 'nope-2', 'nope-3'] });
+  assert.deepEqual(r.results.map((x) => x.code), ['UNKNOWN_SESSION', 'UNKNOWN_SESSION', 'UNKNOWN_SESSION']);
+  assert.equal(instanceReads(host) - reads, 1);
+});
+
+// Invariant: a request cannot make the result grow without bound: too many entries are refused before any host request, and a failed entry does not repeat the list of conductors.
+test('watch refuses more entries than the cap and keeps entry failures short', async (t) => {
+  const { host, app } = await setup(t);
+  const over = await callTool(app, 'watch_conductor_session', { sessions: Array.from({ length: MAX_WATCH_SESSIONS + 1 }, (_, i) => `s${i}`) });
+  assert.deepEqual([over.ok, over.code], [false, 'INVALID_ARGS']);
+  assert.equal(host.requests.length, 0);
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['nope'] });
+  assert.equal(r.results[0].code, 'UNKNOWN_SESSION');
+  assert.doesNotMatch(r.results[0].message, /Available/);
+  assert.doesNotMatch(r.results[0].message, /cond-a/);
 });
 
 // Invariant: one conductor named several ways is watched and reported once.

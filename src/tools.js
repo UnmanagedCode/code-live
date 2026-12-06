@@ -6,6 +6,8 @@
 
 import { parseMessageKey } from './eventMessages.js';
 
+// The most conductors one watch call may name, well above a realistic "watch all".
+export const MAX_WATCH_SESSIONS = 100;
 const SESSIONS_DESC = 'The conductors to watch, each a session id (from its CONDUCTOR UPDATE or list_conductor_sessions) or exact title. For all conductors, every sessionId from list_conductor_sessions.';
 const SESSION_PARAM = { type: 'STRING', description: "The conductor's session id, from its CONDUCTOR UPDATE or list_conductor_sessions, or its exact title." };
 
@@ -134,6 +136,7 @@ function requiredSessions(args) {
   if (v === undefined || v === null) throw new ArgError(NO_SESSIONS);
   if (!Array.isArray(v)) throw new ArgError('sessions must be a list of session ids or titles');
   if (v.length === 0) throw new ArgError(NO_SESSIONS);
+  if (v.length > MAX_WATCH_SESSIONS) throw new ArgError(`sessions has at most ${MAX_WATCH_SESSIONS} entries`);
   return v.map((e, i) => {
     if (typeof e !== 'string') throw new ArgError(`sessions[${i}] must be a string`);
     if (e.trim() === '') throw new ArgError(`sessions[${i}] is empty`);
