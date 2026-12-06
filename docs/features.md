@@ -82,10 +82,10 @@ Failures come back to Gemini as `ok:false` with a code, and Gemini explains them
 
 ## Announced conductors
 
-Only conductors code-live has acted on are announced; every other conductor stays silent, including the one you may be talking to in code-conductor's own UI.
+Only conductors code-live has acted on or been asked to watch are announced; every other conductor stays silent, including the one you may be talking to in code-conductor's own UI.
 
 - **How a conductor is added** (the first time only): `create_conductor_session`, `watch_conductor_session`, `send_to_conductor`, `answer_conductor_question`, `approve_conductor_plan` or `reject_conductor_plan` for it. `read_conductor_messages` and `list_conductor_sessions` never add one.
-- **Adding marks the past as handled.** Turns the conductor had already finished are not announced. A question or plan it is still waiting on is not a finished turn: it is announced once when the conductor is added. An answer or decision marks the question or plan it responds to as handled, whether or not the conductor was already announced, so it is not announced again while the host still shows it. If the host rejects the answer or decision, the mark is undone and the question or plan is announced again.
+- **Adding marks the past as handled.** Turns the conductor had already finished are not announced, except a turn it is still holding (ended while a worker, a job or subagents keep it busy), which is announced when it settles. A question or plan it is still waiting on is not a finished turn: it is announced once when the conductor is added. An answer or decision marks the question or plan it responds to as handled, whether or not the conductor was already announced, so it is not announced again while the host still shows it. If the host rejects the answer or decision, the mark is undone and the question or plan is announced again.
 - **A watched conductor's turn in flight is announced.** One that is mid-turn, or whose turn ended while a worker, a job or subagents keep it busy, has that turn announced when it settles. An idle one is announced from its next turn.
 - **Acting on an announced conductor again changes nothing**: its record of announced turns is kept.
 - **How a conductor is removed:** only when it ends. A conductor that is gone from code-conductor's list, no longer a conductor, or whose events the host 404s is dropped from the announced set. There is no tool to stop announcing a live conductor.

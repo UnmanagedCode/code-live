@@ -173,7 +173,64 @@ test('watch reports the status read after the baseline', async (t) => {
   });
   const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
   assert.equal(r.status, 'idle');
+  assert.match(r.note, /idle right now/, 'the note follows the status read after the baseline');
+  assert.doesNotMatch(r.note, /still working/);
 });
+
+// Invariant: a turn that ends into a held state between the lookup and the baseline may have been marked handled, so the result never promises an announcement and points to read_conductor_messages.
+test('watch does not promise an announcement when the conductor became held after the lookup', async (t) => {
+  const { host, app } = await setup(t, { events: { 'cond-b': [text('old'), { kind: 'turn_end' }] } });
+  let once = true;
+  host.onEvents((id) => {
+    if (id !== 'cond-b' || !once) return;
+    once = false;
+    host.finishTurn('cond-b', 'ended into a worker wait', { frames: false, row: { awaitingWake: true } });
+  });
+  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
+  assert.equal(r.ok, true);
+  assert.equal(r.status, 'on a worker');
+  assert.match(r.note, /just finished/);
+  assert.match(r.note, /may not be announced/);
+  assert.match(r.note, /read_conductor_messages/);
+  assert.doesNotMatch(r.note, /will be announced when it finishes/);
+});
+
+// Invariant: only a conductor that is working (running, on a worker, on a job) is told its reply will be announced; any other host status gets a neutral note.
+test('watch gives a neutral note for a status that is neither working nor idle', async (t) => {
+  const { host, app } = await setup(t);
+  for (const status of ['crashed', 'exited', 'spawning']) {
+    host.setRow('cond-a', { status, displayStatus: status });
+    const r = await callTool(app, 'watch_conductor_session', { session: 'cond-a' });
+    assert.equal(r.ok, true, status);
+    assert.equal(r.status, status);
+    assert.doesNotMatch(r.note, /still working|will be announced when it finishes|idle right now/, status);
+    assert.match(r.note, /not working/, status);
+  }
+  host.setRow('cond-a', { status: 'idle', displayStatus: 'idle', waitingOnJob: true });
+  assert.match((await callTool(app, 'watch_conductor_session', { session: 'cond-a' })).note, /still working/);
+});
+
+// Invariant: a conductor that disappears after the watch was persisted does not turn the call into a failure; the result falls back to the status of the row it resolved first.
+for (const [code, vanish] of [
+  ['UNKNOWN_SESSION', (host) => { host.state.instances = host.state.instances.filter((i) => i.id !== 'cond-b'); }],
+  ['NOT_A_CONDUCTOR', (host) => host.setRow('cond-b', { project: 'code-live' })],
+]) {
+  test(`watch falls back to the first row when the re-read finds ${code}`, async (t) => {
+    const { host, app } = await setup(t);
+    const real = app.deps.announcer.watch.bind(app.deps.announcer);
+    const watch = t.mock.method(app.deps.announcer, 'watch', async (...args) => {
+      const out = await real(...args);
+      vanish(host);
+      return out;
+    });
+    const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
+    assert.equal(r.ok, true);
+    assert.equal(r.sessionId, 'cond-b');
+    assert.equal(r.status, 'running');
+    assert.match(r.note, /still working/);
+    assert.equal(watch.mock.callCount(), 1, 'the watch had completed before the conductor vanished');
+  });
+}
 
 // Invariant: watch requires a non-empty string session and makes no host request without one.
 test('watch validates its session argument before any host request', async (t) => {

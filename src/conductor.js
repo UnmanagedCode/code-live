@@ -11,10 +11,21 @@ import { describeAnswers, resolveAnswers, remapQuestion } from './answerMapping.
 const CUT_HINT = 'Messages marked truncated are cut: read each whole with its messageKey, part 1 up to parts.';
 const TURN_HINT = 'The start of this turn is further back than the read could reach: a plan or question of the turn may be older. Read older messages with before set to nextBefore.';
 const REPLY_NOTE = 'The reply will be announced when the conductor finishes its turn.';
+const WORKING = new Set(['running', 'on a worker', 'on a job']);
 const IDLE_NOTE = 'The conductor is idle right now: it is not working on anything. Its next finished turn will be announced; read_conductor_messages reads its latest reply.';
 const BUSY_NOTE = 'The conductor is still working. Its reply will be announced when it finishes.';
+const NEUTRAL_NOTE = 'The conductor is not working on anything and is not idle either. Its next finished turn will be announced if it runs again; read_conductor_messages reads its latest reply.';
+const RACE_NOTE = 'A turn of the conductor just finished while it was being watched and may not be announced. Read it with read_conductor_messages; the conductor is still busy, and a later turn will be announced.';
 const APPROVED_NOTE = 'The conductor is now running without permission prompts. Its reply will be announced when it finishes its turn.';
 const REJECTED_NOTE = 'The conductor will revise the plan. Its reply will be announced when it finishes its turn.';
+
+// A conductor that was not held at the lookup but is now may have had its held
+// turn marked handled by the baseline, so it is not promised an announcement.
+function noteFor(status, becameHeld) {
+  if (status === 'idle') return IDLE_NOTE;
+  if (becameHeld) return RACE_NOTE;
+  return WORKING.has(status) ? BUSY_NOTE : NEUTRAL_NOTE;
+}
 
 // `detail` carries the fields the tool result may show Gemini (see tools.js).
 function fail(code, message, detail) {
@@ -244,9 +255,13 @@ export function createConductorService({ api, link, announcer, hostMcp }) {
     async watch({ session }) {
       const row = await resolve(session);
       await announcer.watch(row.id, isHeld(row) ? { seq: -1 } : {});
-      const now = await resolve(row.id);
+      // The watch is persisted by now: a conductor that vanished since is not a failure.
+      const now = await resolve(row.id).catch((e) => {
+        if (e.code === 'UNKNOWN_SESSION' || e.code === 'NOT_A_CONDUCTOR') return row;
+        throw e;
+      });
       const { title, status } = summarize(now);
-      return { ok: true, sessionId: row.id, title, status, note: status === 'idle' ? IDLE_NOTE : BUSY_NOTE };
+      return { ok: true, sessionId: row.id, title, status, note: noteFor(status, isHeld(now) && !isHeld(row)) };
     },
 
     async send({ text, session }) {
