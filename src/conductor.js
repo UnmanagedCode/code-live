@@ -15,15 +15,11 @@ const IDLE_NOTE = 'The conductor is idle right now: it is not working on anythin
 const BUSY_NOTE = 'The conductor is still working. Its reply will be announced when it finishes.';
 const NEUTRAL_NOTE = 'The conductor is not working on anything and is not idle either. Its next finished turn will be announced if it runs again; read_conductor_messages reads its latest reply.';
 const GONE_NOTE = 'The conductor is no longer listed, so nothing will be announced for it.';
-const RACE_NOTE = 'A turn of the conductor may have just finished while it was being watched and may not be announced. Read it with read_conductor_messages; the conductor is still busy, and a later turn will be announced.';
 const APPROVED_NOTE = 'The conductor is now running without permission prompts. Its reply will be announced when it finishes its turn.';
 const REJECTED_NOTE = 'The conductor will revise the plan. Its reply will be announced when it finishes its turn.';
 
-// A conductor that was not held at the lookup but is now may have had a turn
-// that just ended marked handled by the baseline, so it is not promised an announcement.
-function noteFor(now, becameHeld) {
+function noteFor(now) {
   if (summarize(now).status === 'idle') return IDLE_NOTE;
-  if (becameHeld) return RACE_NOTE;
   return isWorking(now) ? BUSY_NOTE : NEUTRAL_NOTE;
 }
 
@@ -47,9 +43,11 @@ function describe(rows) {
 }
 
 export function createConductorService({ api, link, announcer, hostMcp }) {
-  // Resolves a session id or exact (case-insensitive) title to a conductor row.
-  async function resolve(session) {
-    const all = await api.listInstances();
+  // Resolves a session id or exact (case-insensitive) title to a conductor row
+  // among the listed instances.
+  // `brief` leaves the entry and the conductor list out of a failure, for the
+  // entries of a list call, whose total result must stay small.
+  function match(all, session, { brief = false } = {}) {
     const rows = all.filter(isConductor);
     if (all.some((i) => i.id === session && !isConductor(i))) {
       throw fail('NOT_A_CONDUCTOR', 'That session is a worker, not a conductor. Code Live only works with conductor sessions.');
@@ -59,8 +57,43 @@ export function createConductorService({ api, link, announcer, hostMcp }) {
     const wanted = session.toLowerCase();
     const byTitle = rows.filter((r) => summarize(r).title.toLowerCase() === wanted);
     if (byTitle.length === 1) return byTitle[0];
-    if (byTitle.length > 1) throw fail('AMBIGUOUS_SESSION', `Several conductor sessions match "${session}": ${describe(byTitle)}. Use the session id.`);
-    throw fail('UNKNOWN_SESSION', `No conductor session matches "${session}". Available: ${describe(rows)}.`);
+    if (byTitle.length > 1) throw fail('AMBIGUOUS_SESSION', brief ? 'Several conductor sessions have that title. Use the session id.' : `Several conductor sessions match "${session}": ${describe(byTitle)}. Use the session id.`);
+    throw fail('UNKNOWN_SESSION', brief ? 'No conductor session matches that entry; list_conductor_sessions lists them.' : `No conductor session matches "${session}". Available: ${describe(rows)}.`);
+  }
+
+  async function resolve(session) {
+    return match(await api.listInstances(), session);
+  }
+
+  // A coded failure belongs to its entry; an uncoded one is a bug and fails the call.
+  function entryFailure(session, e) {
+    if (typeof e?.code !== 'string') throw e;
+    return { ok: false, session, code: e.code, message: e.message };
+  }
+
+  // Adds one conductor to the announced set without prompting or changing it.
+  // A held turn (ended, but a worker, job or subagents keep the conductor
+  // busy) is announced once it settles, so its cursor sits below it: the
+  // announcer announces only the newest turn_end above the cursor, and no
+  // events are read, so a bounded page cannot hide it. A mid-turn or settled
+  // conductor takes the plain baseline. The status is read after the baseline
+  // so a turn that ended in between is reported as idle. A conductor this call
+  // added that is not held at the lookup but is held at that second read had
+  // its held turn marked handled by the baseline, so its cursor is lowered
+  // (`includeHeldTurn`) and the turn is announced once it settles.
+  async function watchRow(row) {
+    const heldAtLookup = isHeld(row);
+    const includeHeldTurn = await announcer.watch(row.id, heldAtLookup ? { seq: -1 } : {});
+    // The watch is persisted by now: a conductor that vanished since is not a failure.
+    let now = null;
+    try {
+      now = await resolve(row.id);
+    } catch (e) {
+      if (e.code !== 'UNKNOWN_SESSION' && e.code !== 'NOT_A_CONDUCTOR') throw e;
+    }
+    if (now && includeHeldTurn && !heldAtLookup && isHeld(now)) await includeHeldTurn();
+    const { title, status } = summarize(now ?? row);
+    return { ok: true, sessionId: row.id, title, status, note: now ? noteFor(now) : GONE_NOTE };
   }
 
   // The host's public session id, read from the live row every time: it is
@@ -245,25 +278,32 @@ export function createConductorService({ api, link, announcer, hostMcp }) {
       return { ok: true, session: summarize(inst) };
     },
 
-    // Adds the conductor to the announced set without prompting or changing it.
-    // A held turn (ended, but a worker, job or subagents keep the conductor
-    // busy) is announced once it settles, so its cursor sits below it: the
-    // announcer announces only the newest turn_end above the cursor, and no
-    // events are read, so a bounded page cannot hide it. A mid-turn or settled
-    // conductor takes the plain baseline. The status is read after the baseline
-    // so a turn that ended in between is reported as idle.
-    async watch({ session }) {
-      const row = await resolve(session);
-      await announcer.watch(row.id, isHeld(row) ? { seq: -1 } : {});
-      // The watch is persisted by now: a conductor that vanished since is not a failure.
-      let now = null;
-      try {
-        now = await resolve(row.id);
-      } catch (e) {
-        if (e.code !== 'UNKNOWN_SESSION' && e.code !== 'NOT_A_CONDUCTOR') throw e;
+    // Watches the named conductors in the order given, resolving every entry
+    // against one list read. A conductor named twice (by id and by title) is
+    // watched and reported once. Each entry reports on its own: an unknown,
+    // ambiguous or worker entry, or a host failure while watching one
+    // conductor, does not stop the others.
+    async watch({ sessions }) {
+      const all = await api.listInstances();
+      const seen = new Set();
+      const results = [];
+      for (const session of sessions) {
+        let row;
+        try {
+          row = match(all, session, { brief: true });
+        } catch (e) {
+          results.push(entryFailure(session, e));
+          continue;
+        }
+        if (seen.has(row.id)) continue;
+        seen.add(row.id);
+        try {
+          results.push(await watchRow(row));
+        } catch (e) {
+          results.push(entryFailure(session, e));
+        }
       }
-      const { title, status } = summarize(now ?? row);
-      return { ok: true, sessionId: row.id, title, status, note: now ? noteFor(now, isHeld(now) && !isHeld(row)) : GONE_NOTE };
+      return { ok: true, results };
     },
 
     async send({ text, session }) {

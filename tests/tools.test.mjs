@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startFakeHost } from './fakes/fakeHost.mjs';
-import { DECLARATIONS } from '../src/tools.js';
+import { DECLARATIONS, MAX_WATCH_SESSIONS } from '../src/tools.js';
 import { PART_CHARS, MAX_TEXT } from '../src/hostEvents.js';
 import { startApp, callTool, req, CONDUCTOR_A, CONDUCTOR_B, WORKER } from './helpers.mjs';
 
@@ -20,7 +20,16 @@ async function setup(t, { instances = [CONDUCTOR_A, CONDUCTOR_B, WORKER], events
 const text = (t) => ({ kind: 'assistant_message', message: { content: [{ type: 'text', text: t }] } });
 const toolOnly = { kind: 'assistant_message', message: { content: [{ type: 'tool_use', id: 'x', name: 'Bash', input: {} }] } };
 
-const CONDUCTOR_TOOLS = ['watch_conductor_session', 'send_to_conductor', 'read_conductor_messages', 'answer_conductor_question', 'approve_conductor_plan', 'reject_conductor_plan'];
+// Watches one conductor through the tool and returns its result entry.
+async function watchOne(app, session) {
+  const r = await callTool(app, 'watch_conductor_session', { sessions: [session] });
+  assert.equal(r.ok, true);
+  assert.equal(r.results.length, 1);
+  return r.results[0];
+}
+const instanceReads = (host) => host.requests.filter((q) => q.method === 'GET' && q.url === '/api/instances').length;
+
+const CONDUCTOR_TOOLS = ['send_to_conductor', 'read_conductor_messages', 'answer_conductor_question', 'approve_conductor_plan', 'reject_conductor_plan'];
 
 test('every tool that acts on a conductor declares session as a required string', () => {
   const byName = Object.fromEntries(DECLARATIONS.map((d) => [d.name, d.parameters]));
@@ -122,13 +131,16 @@ test('send by id or case-insensitive title starts announcing that conductor once
 // Invariant: watching does not prompt, resume or change the conductor.
 test('watch adds the named conductor without prompting or changing it', async (t) => {
   const { host, app } = await setup(t, { events: { 'cond-b': [text('old'), { kind: 'turn_end' }] } });
-  const r = await callTool(app, 'watch_conductor_session', { session: 'BUILD THE BETA RELEASE PIPELINE AND REPORT BACK ON EVERYTHI…' });
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['BUILD THE BETA RELEASE PIPELINE AND REPORT BACK ON EVERYTHI…'] });
   assert.deepEqual(r, {
     ok: true,
-    sessionId: 'cond-b',
-    title: 'Build the beta release pipeline and report back on everythi…',
-    status: 'running',
-    note: 'The conductor is still working. Its reply will be announced when it finishes.',
+    results: [{
+      ok: true,
+      sessionId: 'cond-b',
+      title: 'Build the beta release pipeline and report back on everythi…',
+      status: 'running',
+      note: 'The conductor is still working. Its reply will be announced when it finishes.',
+    }],
   });
   assert.equal(host.prompts.length, 0);
   assert.equal(host.mcpCalls.length, 0);
@@ -143,7 +155,7 @@ test('watching an already-watched conductor keeps its cursor', async (t) => {
   await callTool(app, 'send_to_conductor', { session: 'cond-b', text: 'go' });
   const before = app.deps.state.get().watched['cond-b'];
   host.finishTurn('cond-b', 'new', { frames: false });
-  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
+  const r = await watchOne(app, 'cond-b');
   assert.equal(r.ok, true);
   assert.deepEqual(app.deps.state.get().watched['cond-b'], before);
 });
@@ -151,13 +163,13 @@ test('watching an already-watched conductor keeps its cursor', async (t) => {
 // Invariant: the result tells Gemini whether the conductor is mid-turn, waiting or idle right now.
 test('watch reports idle for a settled conductor and a working status for a busy one', async (t) => {
   const { host, app } = await setup(t);
-  const idle = await callTool(app, 'watch_conductor_session', { session: 'cond-a' });
+  const idle = await watchOne(app, 'cond-a');
   assert.equal(idle.status, 'idle');
   assert.match(idle.note, /idle right now/);
   assert.match(idle.note, /read_conductor_messages/);
-  assert.equal((await callTool(app, 'watch_conductor_session', { session: 'cond-b' })).status, 'running');
+  assert.equal((await watchOne(app, 'cond-b')).status, 'running');
   host.setRow('cond-a', { awaitingWake: true });
-  const held = await callTool(app, 'watch_conductor_session', { session: 'cond-a' });
+  const held = await watchOne(app, 'cond-a');
   assert.equal(held.status, 'on a worker');
   assert.match(held.note, /still working/);
 });
@@ -171,15 +183,15 @@ test('watch reports the status read after the baseline', async (t) => {
     once = false;
     host.finishTurn('cond-b', 'just finished', { frames: false });
   });
-  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
+  const r = await watchOne(app, 'cond-b');
   assert.equal(r.status, 'idle');
   assert.match(r.note, /idle right now/, 'the note follows the status read after the baseline');
   assert.doesNotMatch(r.note, /still working/);
 });
 
-// Invariant: a turn that ends into a held state between the lookup and the baseline may have been marked handled, so the result never promises an announcement and points to read_conductor_messages, whatever keeps the conductor busy.
+// Invariant: no result warns that a turn may go unannounced, and a conductor that turns held during the watch is promised its reply like any held one.
 for (const [field, busy, label] of [['awaitingWake', true, 'on a worker'], ['waitingOnJob', true, 'on a job'], ['displayStatus', 'running', 'running']]) {
-  test(`watch does not promise an announcement when the conductor became held (${field}) after the lookup`, async (t) => {
+  test(`watch gives a conductor that became held (${field}) after the lookup the same note as one held at the lookup`, async (t) => {
     const { host, app } = await setup(t, { events: { 'cond-b': [text('old'), { kind: 'turn_end' }] } });
     let once = true;
     host.onEvents((id) => {
@@ -187,13 +199,13 @@ for (const [field, busy, label] of [['awaitingWake', true, 'on a worker'], ['wai
       once = false;
       host.finishTurn('cond-b', 'ended into a busy wait', { frames: false, row: { [field]: busy } });
     });
-    const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
+    const r = await watchOne(app, 'cond-b');
     assert.equal(r.ok, true);
     assert.equal(r.status, label);
-    assert.match(r.note, /may have just finished/);
-    assert.match(r.note, /may not be announced/);
-    assert.match(r.note, /read_conductor_messages/);
-    assert.doesNotMatch(r.note, /will be announced when it finishes/);
+    host.setRow('cond-a', { status: 'idle', displayStatus: field === 'displayStatus' ? 'running' : 'idle', [field]: busy });
+    const held = await watchOne(app, 'cond-a');
+    assert.equal(r.note, held.note);
+    assert.doesNotMatch(r.note, /not be announced/);
   });
 }
 
@@ -202,18 +214,18 @@ test('watch gives a neutral note for a status that is neither working nor idle',
   const { host, app } = await setup(t);
   for (const status of ['crashed', 'exited', 'spawning']) {
     host.setRow('cond-a', { status, displayStatus: status });
-    const r = await callTool(app, 'watch_conductor_session', { session: 'cond-a' });
+    const r = await watchOne(app, 'cond-a');
     assert.equal(r.ok, true, status);
     assert.equal(r.status, status);
     assert.doesNotMatch(r.note, /still working|will be announced when it finishes|idle right now/, status);
     assert.match(r.note, /not working/, status);
   }
   host.setRow('cond-a', { status: 'idle', displayStatus: 'idle', waitingOnJob: true });
-  assert.match((await callTool(app, 'watch_conductor_session', { session: 'cond-a' })).note, /still working/);
+  assert.match((await watchOne(app, 'cond-a')).note, /still working/);
 });
 
-// Invariant: the fallback is narrow: a re-read that fails for any other reason propagates as a failed result, never a made-up success.
-test('watch propagates a re-read failure other than a vanished conductor', async (t) => {
+// Invariant: the fallback is narrow: a re-read that fails for any other reason is reported on its entry, never turned into a success.
+test('watch reports a re-read failure other than a vanished conductor on its entry', async (t) => {
   const { app } = await setup(t);
   const real = app.deps.announcer.watch.bind(app.deps.announcer);
   t.mock.method(app.deps.announcer, 'watch', async (...args) => {
@@ -221,8 +233,11 @@ test('watch propagates a re-read failure other than a vanished conductor', async
     t.mock.method(app.deps.api, 'listInstances', async () => { throw Object.assign(new Error('host went away'), { code: 'HOST_UNAVAILABLE' }); });
     return out;
   });
-  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
-  assert.deepEqual([r.ok, r.code], [false, 'HOST_UNAVAILABLE']);
+  const top = await callTool(app, 'watch_conductor_session', { sessions: ['cond-b'] });
+  assert.equal(top.ok, true);
+  assert.equal(top.results.length, 1);
+  const r = top.results[0];
+  assert.deepEqual([r.ok, r.session, r.code], [false, 'cond-b', 'HOST_UNAVAILABLE']);
 });
 
 // Invariant: a conductor that disappears after the watch ran does not turn the call into a failure; the result keeps the first row's status but never promises an announcement.
@@ -238,7 +253,7 @@ for (const [code, vanish] of [
       vanish(host);
       return out;
     });
-    const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
+    const r = await watchOne(app, 'cond-b');
     assert.equal(r.ok, true);
     assert.equal(r.sessionId, 'cond-b');
     assert.equal(r.status, 'running');
@@ -249,15 +264,127 @@ for (const [code, vanish] of [
   });
 }
 
-// Invariant: watch requires a non-empty string session and makes no host request without one.
-test('watch validates its session argument before any host request', async (t) => {
+// Invariant: watch requires a non-empty array of non-blank strings and makes no host request without one.
+test('watch validates its sessions argument before any host request', async (t) => {
   const { host, app } = await setup(t);
-  for (const session of [undefined, null, '', '   ']) {
-    const r = await callTool(app, 'watch_conductor_session', session === undefined ? {} : { session });
-    assert.deepEqual([r.ok, r.code], [false, 'INVALID_ARGS']);
+  for (const args of [{}, { sessions: null }, { sessions: [] }, { sessions: 'cond-a' }, { sessions: [''] }, { sessions: ['  '] }, { sessions: [5] }, { sessions: 5 }, { session: 'cond-a' }]) {
+    const r = await callTool(app, 'watch_conductor_session', args);
+    assert.deepEqual([r.ok, r.code], [false, 'INVALID_ARGS'], JSON.stringify(args));
   }
-  assert.equal((await callTool(app, 'watch_conductor_session', { session: 5 })).code, 'INVALID_ARGS');
   assert.equal(host.requests.length, 0);
+});
+
+// Invariant: the declaration uses only one-type-per-node schema, and Gemini is pointed at the list tool for "all".
+test('watch_conductor_session declares sessions as a required array of strings', () => {
+  const params = DECLARATIONS.find((d) => d.name === 'watch_conductor_session').parameters;
+  assert.deepEqual(params.required, ['sessions']);
+  assert.equal(params.properties.sessions.type, 'ARRAY');
+  assert.equal(params.properties.sessions.items.type, 'STRING');
+  assert.equal(params.properties.session, undefined);
+  assert.match(params.properties.sessions.description, /list_conductor_sessions/);
+});
+
+// Invariant: the conductors are watched in the order given.
+test('watch adds every named conductor in one call, in order', async (t) => {
+  const { host, app } = await setup(t);
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['cond-b', 'Alpha plan'] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.results.map((x) => [x.ok, x.sessionId, x.status]), [[true, 'cond-b', 'running'], [true, 'cond-a', 'idle']]);
+  for (const x of r.results) assert.equal(typeof x.note, 'string');
+  assert.deepEqual(Object.keys(app.deps.state.get().watched), ['cond-b', 'cond-a']);
+  assert.equal(host.prompts.length, 0);
+  assert.equal(host.mcpCalls.length, 0);
+});
+
+// Invariant: the entries are resolved from one list read, plus one re-read per watched conductor. The announcer is stubbed so it queues no passes that read the list.
+test('watch reads the instance list once for all entries and once more per conductor', async (t) => {
+  const { host, app } = await setup(t);
+  t.mock.method(app.deps.announcer, 'watch', async () => null);
+  const reads = instanceReads(host);
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['cond-b', 'Alpha plan'] });
+  assert.equal(r.results.length, 2);
+  assert.equal(instanceReads(host) - reads, 3);
+});
+
+// Invariant: entries that resolve to nothing cost the one shared list read and no more.
+test('watch reads the instance list once when no entry resolves', async (t) => {
+  const { host, app } = await setup(t);
+  const reads = instanceReads(host);
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['nope-1', 'nope-2', 'nope-3'] });
+  assert.deepEqual(r.results.map((x) => x.code), ['UNKNOWN_SESSION', 'UNKNOWN_SESSION', 'UNKNOWN_SESSION']);
+  assert.equal(instanceReads(host) - reads, 1);
+});
+
+// Invariant: a request cannot make the result grow without bound: too many entries are refused before any host request, and a failed entry does not repeat the list of conductors.
+test('watch refuses more entries than the cap and keeps entry failures short', async (t) => {
+  const { host, app } = await setup(t);
+  const over = await callTool(app, 'watch_conductor_session', { sessions: Array.from({ length: MAX_WATCH_SESSIONS + 1 }, (_, i) => `s${i}`) });
+  assert.deepEqual([over.ok, over.code], [false, 'INVALID_ARGS']);
+  assert.equal(host.requests.length, 0);
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['nope'] });
+  assert.equal(r.results[0].code, 'UNKNOWN_SESSION');
+  assert.equal(r.results[0].session, 'nope');
+  assert.doesNotMatch(r.results[0].message, /Available/);
+  assert.doesNotMatch(r.results[0].message, /cond-a/);
+  assert.doesNotMatch(r.results[0].message, /nope/);
+});
+
+// Invariant: the cap is an owner-fixed bar of 100; exactly that many entries are accepted.
+test('watch accepts exactly the cap of entries', async (t) => {
+  const { app } = await setup(t);
+  assert.equal(MAX_WATCH_SESSIONS, 100);
+  const r = await callTool(app, 'watch_conductor_session', { sessions: Array.from({ length: MAX_WATCH_SESSIONS }, (_, i) => `s${i}`) });
+  assert.equal(r.ok, true);
+  assert.equal(r.results.length, MAX_WATCH_SESSIONS);
+  assert.ok(r.results.every((x) => x.code === 'UNKNOWN_SESSION'));
+});
+
+// Invariant: one conductor named several ways is watched and reported once.
+test('watch reports a conductor named twice, by id and by title, once', async (t) => {
+  const { app } = await setup(t);
+  const watch = t.mock.method(app.deps.announcer, 'watch');
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['cond-a', 'alpha PLAN', 'cond-a'] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.results.map((x) => x.sessionId), ['cond-a']);
+  assert.equal(watch.mock.callCount(), 1);
+});
+
+// Invariant: a bad entry names itself and its reason, and never drops or blocks the others; a worker is never read.
+test('watch reports each bad entry on its own and still watches the rest', async (t) => {
+  const dup = { ...CONDUCTOR_A, id: 'cond-c', sessionId: 's-c' };
+  const { host, app } = await setup(t, { instances: [CONDUCTOR_A, dup, CONDUCTOR_B, WORKER] });
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['cond-b', 'nope', 'worker-1', 'alpha plan', 'cond-a'] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.results.map((x) => [x.ok, x.sessionId ?? x.session, x.code]), [
+    [true, 'cond-b', undefined],
+    [false, 'nope', 'UNKNOWN_SESSION'],
+    [false, 'worker-1', 'NOT_A_CONDUCTOR'],
+    [false, 'alpha plan', 'AMBIGUOUS_SESSION'],
+    [true, 'cond-a', undefined],
+  ]);
+  assert.deepEqual(Object.keys(app.deps.state.get().watched), ['cond-b', 'cond-a']);
+  assert.ok(!host.requests.some((q) => q.url.includes('worker-1')));
+});
+
+// Invariant: a per-conductor host failure is scoped to its entry.
+test('a host failure while watching one conductor is reported on its entry and the next entries still run', async (t) => {
+  const { host, app } = await setup(t);
+  host.state.eventsGone.add('cond-a');
+  host.setRow('cond-b', { status: 'idle', displayStatus: 'idle' });
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['cond-a', 'cond-b'] });
+  assert.equal(r.ok, true);
+  assert.deepEqual([r.results[0].ok, r.results[0].session, r.results[0].code], [false, 'cond-a', 'SESSION_GONE']);
+  assert.deepEqual([r.results[1].ok, r.results[1].sessionId], [true, 'cond-b']);
+  assert.ok(app.deps.state.get().watched['cond-b']);
+});
+
+// Invariant: when no entry can be resolved, the call fails rather than reporting an empty success.
+test('watch fails as a whole when the shared lookup fails', async (t) => {
+  const { app } = await setup(t);
+  t.mock.method(app.deps.api, 'listInstances', async () => { throw Object.assign(new Error('host went away'), { code: 'HOST_UNAVAILABLE' }); });
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['cond-a'] });
+  assert.deepEqual([r.ok, r.code], [false, 'HOST_UNAVAILABLE']);
+  assert.deepEqual(app.deps.state.get().watched, {});
 });
 
 // Invariant: a read lists the last N text messages with their keys from the events route alone, and never starts announcing.
