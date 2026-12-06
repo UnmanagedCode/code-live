@@ -61,6 +61,7 @@ export async function startFakeHost({ instances = [], events = {}, port = 0 } = 
   const requests = [];
   const prompts = [];
   const promptHooks = [];
+  const eventsHooks = [];
   const mcpCalls = [];
   const mcpHandlers = {};
   const archiveBelow = new Map();
@@ -123,6 +124,7 @@ export async function startFakeHost({ instances = [], events = {}, port = 0 } = 
     const m = url.pathname.match(/^\/api\/instances\/([^/]+)\/events$/);
     if (req.method === 'GET' && m) {
       const id = decodeURIComponent(m[1]);
+      for (const hook of eventsHooks) hook(id);
       if (!state.instances.some((i) => i.id === id) || state.eventsGone.has(id)) return json(res, 404, { error: 'unknown instance' });
       const num = (key) => (url.searchParams.has(key) ? Number(url.searchParams.get(key)) : null);
       const page = pageEvents(state.events[id] ?? [], { before: num('before'), after: num('after'), limit: num('limit'), archiveBelow: archiveBelow.get(id) });
@@ -161,6 +163,8 @@ export async function startFakeHost({ instances = [], events = {}, port = 0 } = 
     setMcp(name, fn) { mcpHandlers[name] = fn; },
     setAckMode(mode) { ackMode = mode; },
     onPrompt(hook) { promptHooks.push(hook); },
+    // Runs `hook(id)` on every events GET, before the page is served, so a test can change host state between two reads.
+    onEvents(hook) { eventsHooks.push(hook); },
     broadcast(frame) { for (const c of wss.clients) c.send(JSON.stringify(frame)); },
     clientCount: () => wss.clients.size,
     dropConnections() { for (const c of wss.clients) c.terminate(); },

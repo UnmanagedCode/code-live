@@ -67,6 +67,7 @@ Gemini calls `list_conductor_sessions` and `read_conductor_messages` to answer y
 |---|---|
 | `list_conductor_sessions` | the live conductor sessions with each one's run state; worker sessions never appear |
 | `create_conductor_session` | starts a new conductor and announces its replies from then on. It takes no prompt: Gemini follows up with `send_to_conductor` using the returned session id |
+| `watch_conductor_session` | starts announcing the named conductor's replies without prompting or changing it, for "tell me when it's done". Gemini says from the returned run state whether it is still working or already idle, and offers to read its latest reply when idle |
 | `send_to_conductor` | sends your words to the named conductor and announces its replies from then on. The reply comes later as an announcement |
 | `read_conductor_messages` | reads back the latest assistant message of the named session together with the plan or questions its turn ended on. With a `count` (1–10) it reads back exactly that many messages, and with `before` the ones before a message. A listed message is cut at `MAX_TEXT` characters and marked `truncated`; with its `messageKey` Gemini reads it whole, in parts (`PART_CHARS`, both in `src/hostEvents.js`). It never starts announcing the session |
 | `answer_conductor_question` | answers the questions the named conductor is waiting on |
@@ -83,8 +84,9 @@ Failures come back to Gemini as `ok:false` with a code, and Gemini explains them
 
 Only conductors code-live has acted on are announced; every other conductor stays silent, including the one you may be talking to in code-conductor's own UI.
 
-- **How a conductor is added** (the first time only): `create_conductor_session`, `send_to_conductor`, `answer_conductor_question`, `approve_conductor_plan` or `reject_conductor_plan` for it. `read_conductor_messages` and `list_conductor_sessions` never add one.
+- **How a conductor is added** (the first time only): `create_conductor_session`, `watch_conductor_session`, `send_to_conductor`, `answer_conductor_question`, `approve_conductor_plan` or `reject_conductor_plan` for it. `read_conductor_messages` and `list_conductor_sessions` never add one.
 - **Adding marks the past as handled.** Turns the conductor had already finished are not announced. A question or plan it is still waiting on is not a finished turn: it is announced once when the conductor is added. An answer or decision marks the question or plan it responds to as handled, whether or not the conductor was already announced, so it is not announced again while the host still shows it. If the host rejects the answer or decision, the mark is undone and the question or plan is announced again.
+- **A watched conductor's turn in flight is announced.** One that is mid-turn, or whose turn ended while a worker, a job or subagents keep it busy, has that turn announced when it settles. An idle one is announced from its next turn.
 - **Acting on an announced conductor again changes nothing**: its record of announced turns is kept.
 - **How a conductor is removed:** only when it ends. A conductor that is gone from code-conductor's list, no longer a conductor, or whose events the host 404s is dropped from the announced set. There is no tool to stop announcing a live conductor.
 - **The set is stored across backend restarts** in `state.json`. A `state.json` written by a version with a single active target loads as an empty set: nothing is announced until a conductor is acted on again.

@@ -131,6 +131,10 @@ function runState(inst) {
 // neither mid-turn, running subagents, on a worker nor on a job.
 export const isSettled = (inst) => runState(inst) === 'idle';
 
+// The conductor's own turn has ended, but a worker, a job or background
+// subagents keep it busy, and the announcer holds that turn until it settles.
+export const isHeld = (inst) => inst.status === 'idle' && !isSettled(inst);
+
 export function summarize(inst) {
   return {
     sessionId: inst.id,
