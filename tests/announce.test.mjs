@@ -1469,9 +1469,11 @@ test('a holdAsk and undo between the baseline and the lowering do not cancel it'
   host.setRow('cond-a', { status: 'turn', displayStatus: 'turn', awaitingUser: 'question', awaitingUserSource: 'tool' });
   host.addEvent('cond-a', { kind: 'user_question', toolUseId: 'tu9', questions: QUESTIONS });
   const include = await app.deps.announcer.watch('cond-a');
+  const seqBefore = cursor(app).lastHandledTurnSeq;
   const undo = await app.deps.announcer.holdAsk('cond-a', 'question');
   assert.notEqual(cursor(app).lastHandledAskId, null, 'the hold wrote the ask field');
   await undo();
+  assert.equal(cursor(app).lastHandledTurnSeq, seqBefore, 'the hold and its undo left the turn cursor alone');
   await include();
   assert.equal(cursor(app).lastHandledTurnSeq, -1);
   assert.equal(cursor(app).lastHandledMsgId, null);
@@ -1528,4 +1530,26 @@ test('the held-turn lowering is skipped when a replay patch moved the turn curso
   await include();
   assert.equal(cursor(app).lastHandledTurnSeq, before.lastHandledTurnSeq + 5, 'the moved cursor is left alone');
   assert.equal(cursor(app).lastHandledMsgId, before.lastHandledMsgId);
+});
+
+// Invariant: a lowering belongs to the baseline its watch wrote, so a prune and re-add at the same turn seq never lets a stale lowering re-announce a turn.
+test('a stale held-turn lowering is skipped after a prune and a re-add at the same turn seq', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'Asks on B.', frames: false, row: heldAsk('question') });
+  const include = await app.deps.announcer.watch('cond-a');
+  await app.deps.announcer.reconcileRows();
+  await settle(app, sse);
+  assert.equal(announces(sse).length, 1, 'the ask on B is announced alone');
+  // A transient 404 prunes the conductor; an answer's holdAsk adds it again at the same turn seq.
+  host.state.eventsGone.add('cond-a');
+  await app.deps.announcer.reconcile('cond-a');
+  assert.equal(cursor(app), undefined, 'pruned');
+  host.state.eventsGone.delete('cond-a');
+  await app.deps.announcer.holdAsk('cond-a', 'question');
+  await include();
+  assert.notEqual(cursor(app).lastHandledTurnSeq, -1, 'the stale lowering did not run');
+  host.setRow('cond-a', { awaitingWake: false, awaitingUser: null, awaitingUserSource: null });
+  await hint(host, app, sse);
+  await drain(app, sse);
+  assert.equal(announces(sse).length, 1);
 });
