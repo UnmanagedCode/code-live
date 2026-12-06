@@ -1252,10 +1252,18 @@ test('settled asks on two announced conductors cost one list read plus one per c
 
 // ---- watch_conductor_session ----
 
+// Watches one conductor through the tool and returns its result entry.
+async function watchOne(app, session) {
+  const r = await callTool(app, 'watch_conductor_session', { sessions: [session] });
+  assert.equal(r.ok, true);
+  assert.equal(r.results.length, 1);
+  return r.results[0];
+}
+
 // Invariant: the mid-turn baseline marks only finished turns handled, so the turn in flight is announced when it ends.
 test('watching a mid-turn conductor announces the turn in flight when it ends', async (t) => {
   const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-b': [reply('old reply'), { kind: 'turn_end' }] } });
-  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
+  const r = await watchOne(app, 'cond-b');
   assert.equal(r.status, 'running');
   await afterWatchPass(app);
   assert.deepEqual(await drain(app, sse), []);
@@ -1270,7 +1278,7 @@ for (const [field, busy, label] of [['awaitingWake', true, 'on a worker'], ['wai
     const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-a': [reply('old reply'), { kind: 'turn_end' }] } });
     streamTurn(host, 'r1', 'the held turn');
     host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10, [field]: busy });
-    const r = await callTool(app, 'watch_conductor_session', { session: 'cond-a' });
+    const r = await watchOne(app, 'cond-a');
     assert.equal(r.status, label);
     assert.equal(cursor(app).lastHandledTurnSeq, -1);
     await hint(host, app, sse);
@@ -1290,7 +1298,7 @@ test('a held conductor whose only turn_end lies past a full events page is annou
   host.addEvent('cond-a', { kind: 'turn_end', isError: false, stopReason: 'end_turn' });
   host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10, awaitingWake: true });
   const reads = eventReads(host);
-  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-a' });
+  const r = await watchOne(app, 'cond-a');
   assert.equal(r.status, 'on a worker');
   assert.equal(eventReads(host), reads, 'the tool call reads no events');
   assert.equal(cursor(app).lastHandledTurnSeq, -1);
@@ -1303,11 +1311,115 @@ test('a held conductor whose only turn_end lies past a full events page is annou
 // Invariant: an idle conductor's past turns stay silent; only a turn that ends after the watch is announced.
 test('watching an idle settled conductor announces nothing until a later turn ends', async (t) => {
   const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-a': [reply('past reply'), { kind: 'turn_end' }] } });
-  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-a' });
+  const r = await watchOne(app, 'cond-a');
   assert.equal(r.status, 'idle');
   await afterWatchPass(app);
   assert.deepEqual(await drain(app, sse), []);
   host.finishTurn('cond-a', 'a later turn');
   assert.equal((await sse.next('announce')).data.text, 'a later turn');
   assert.deepEqual((await drain(app, sse)).map((a) => a.text), ['a later turn']);
+});
+
+// Makes cond-a mid-turn and lets `finish` run once, as its first events read is served.
+function endDuringBaseline(host, finish) {
+  host.setRow('cond-a', { status: 'turn', displayStatus: 'turn' });
+  let once = true;
+  host.onEvents((id) => {
+    if (id !== 'cond-a' || !once) return;
+    once = false;
+    finish();
+  });
+}
+
+// Invariant: a turn that ends after the watch request is announced once on settle, even though the baseline already saw its turn_end.
+for (const [field, busy, label] of [['awaitingWake', true, 'on a worker'], ['waitingOnJob', true, 'on a job'], ['displayStatus', 'running', 'running']]) {
+  test(`a turn that ends into a held state (${field}) during the watch's baseline is announced once, when it settles`, async (t) => {
+    const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-a': [reply('old reply'), { kind: 'turn_end' }] } });
+    endDuringBaseline(host, () => host.finishTurn('cond-a', 'ended into a busy wait', { frames: false, row: { [field]: busy } }));
+    const r = await watchOne(app, 'cond-a');
+    assert.equal(r.status, label);
+    await hint(host, app, sse);
+    assert.deepEqual(announces(sse), []);
+    host.setRow('cond-a', { [field]: field === 'displayStatus' ? 'idle' : false });
+    await hint(host, app, sse);
+    assert.deepEqual(announces(sse).map((a) => a.text), ['ended into a busy wait']);
+    await drain(app, sse);
+    await hint(host, app, sse);
+    assert.deepEqual(announces(sse).map((a) => a.text), ['ended into a busy wait']);
+  });
+}
+
+// Invariant: lowering clears the recorded counter and queues its own pass, so a conductor that settled before the lowering is still announced without a new hint.
+test('the held-turn lowering re-arms a hint whose full pass already ran', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  streamTurn(host, 'r1', 'held then settled');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10 });
+  const include = await app.deps.announcer.watch('cond-a');
+  await app.deps.announcer.reconcileRows();
+  await include();
+  await app.deps.announcer.watch('cond-a');
+  await settle(app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['held then settled']);
+  await hint(host, app, sse);
+  await drain(app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['held then settled']);
+});
+
+// Invariant: an announcement after the baseline makes the lowering a no-op, so nothing is announced twice.
+test('the held-turn lowering never rewrites a cursor a reconcile has written since', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-a': [reply('old'), { kind: 'turn_end' }] } });
+  const include = await app.deps.announcer.watch('cond-a');
+  streamTurn(host, 'r2', 'later turn');
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10 });
+  await hint(host, app, sse);
+  await include();
+  await drain(app, sse);
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['later turn']);
+});
+
+// Invariant: an ask on the held turn is announced once, whichever of the ask-only pass and the lowering runs first. (A guard: it may pass before the change.)
+test("a question that ends a turn into a held state during the watch's baseline is announced once", async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-a': [reply('old'), { kind: 'turn_end' }] } });
+  endDuringBaseline(host, () => host.finishAsk('cond-a', { kind: 'question', questions: QUESTIONS, prose: 'Asks while a worker runs.', frames: false, row: heldAsk('question') }));
+  const r = await watchOne(app, 'cond-a');
+  assert.equal(r.status, 'on a worker');
+  await hint(host, app, sse);
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  await drain(app, sse);
+  const got = announces(sse);
+  assert.equal(got.length, 1);
+  assert.equal(got[0].ask.kind, 'question');
+  assert.match(got[0].text, /Asks while a worker runs\./);
+});
+
+// Invariant: a watch that did not add the conductor never moves its cursor. (A guard: it may pass before the change.)
+test('watching an already-announced conductor that becomes held after the lookup announces its turn once', async (t) => {
+  const { host, app, sse } = await setup(t);
+  const real = app.deps.announcer.watch.bind(app.deps.announcer);
+  t.mock.method(app.deps.announcer, 'watch', async (...args) => {
+    const out = await real(...args);
+    streamTurn(host, 'r1', 'already announced');
+    host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, awaitingWake: true });
+    await app.deps.announcer.reconcile();
+    return out;
+  });
+  await watchOne(app, 'cond-a');
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  await drain(app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['already announced']);
+});
+
+// Invariant: every entry runs the same per-conductor watch path, including the race fix.
+test('a later entry of a multi-conductor watch gets the race fix too', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-a': [reply('old reply'), { kind: 'turn_end' }] } });
+  endDuringBaseline(host, () => host.finishTurn('cond-a', 'held by a worker', { frames: false, row: { awaitingWake: true } }));
+  const r = await callTool(app, 'watch_conductor_session', { sessions: ['cond-b', 'cond-a'] });
+  assert.deepEqual(r.results.map((x) => x.sessionId), ['cond-b', 'cond-a']);
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  await drain(app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['held by a worker']);
 });

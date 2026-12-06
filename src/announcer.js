@@ -344,12 +344,27 @@ export function createAnnouncer({ api, link, state, publish }) {
     // (-1 for a fresh session); otherwise it is read from the events route, and
     // a failure propagates. A question or plan the row still shows as unanswered
     // is news and is announced once.
+    // Resolves to null when `id` was already announced; otherwise to an async
+    // `includeHeldTurn` for a caller that finds the conductor held after the
+    // baseline: it lowers the cursor this watch wrote to -1, so the held turn is
+    // announced once the conductor settles. It is a no-op once any other write
+    // has replaced that cursor.
     watch: (id, { seq } = {}) => serialize(async () => {
-      if (cursorOf(id)) return false;
+      if (cursorOf(id)) return null;
       await addCursor(id, { seq });
-      return true;
-    }).then((added) => {
-      if (added) announcer.reconcileLogged({ rows: true });
+      return cursorOf(id);
+    }).then((written) => {
+      if (!written) return null;
+      announcer.reconcileLogged({ rows: true });
+      return async () => {
+        const lowered = await serialize(async () => {
+          if (cursorOf(id) !== written) return false;
+          settledTurns.delete(id);
+          await patchCursor(id, { lastHandledTurnSeq: -1, lastHandledMsgId: null });
+          return true;
+        });
+        if (lowered) announcer.reconcileLogged({ rows: true });
+      };
     }),
 
     // For a caller about to answer or decide `id`'s pending ask of `kind`

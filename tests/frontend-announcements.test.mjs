@@ -343,12 +343,14 @@ test('formatAnnouncement equals the text the page injects', async () => {
   }
 });
 
-// Invariant: the system prompt has Gemini relay the watch result's note, so a warning in it reaches the user.
+// Invariant: the prompt asks for one call for several conductors and has no relay instruction for a warning that no longer exists, so each result's status, note or failure, and any pointer to read_conductor_messages, reach the user.
 test('the system prompt has Gemini relay the note of a watch result', () => {
   const line = SYSTEM_PROMPT.split('\n').find((l) => l.includes('call watch_conductor_session'));
   assert.ok(line, 'a line tells Gemini when to call watch_conductor_session');
   assert.match(line, /\bnote\b/);
   assert.match(line, /read_conductor_messages/);
   assert.doesNotMatch(line, /from its status/);
+  assert.doesNotMatch(line, /not be announced/);
+  assert.match(line, /\bonce\b/);
   assert.equal(SYSTEM_PROMPT.split('\n').filter((l) => l.includes('call watch_conductor_session')).length, 1);
 });

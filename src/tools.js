@@ -1,11 +1,12 @@
 // The Gemini function-calling tools: their declarations (sent in the
 // Live setup) and the dispatcher that validates args and calls the conductor
-// service. Every tool that acts on a conductor requires its `session`.
+// service. Every tool that acts on a conductor names it: `session`, or `sessions` for watch_conductor_session.
 // callTool never throws; every failure is an {ok:false, code} result that
 // Gemini reads back to the user.
 
 import { parseMessageKey } from './eventMessages.js';
 
+const SESSIONS_DESC = 'The conductors to watch, each a session id (from its CONDUCTOR UPDATE or list_conductor_sessions) or exact title. For all conductors, every sessionId from list_conductor_sessions.';
 const SESSION_PARAM = { type: 'STRING', description: "The conductor's session id, from its CONDUCTOR UPDATE or list_conductor_sessions, or its exact title." };
 
 export const DECLARATIONS = [
@@ -21,8 +22,8 @@ export const DECLARATIONS = [
   },
   {
     name: 'watch_conductor_session',
-    description: "Start announcing the named conductor's replies without prompting or changing it. Only when the user asks to be told when a conductor finishes. A turn running now is announced when it finishes. The result's note says whether the conductor is working, idle or in another state, and whether a finished turn must be read instead of waiting for an announcement; relay it.",
-    parameters: { type: 'OBJECT', properties: { session: SESSION_PARAM }, required: ['session'] },
+    description: "Start announcing the named conductors' replies without prompting or changing them. Only when the user asks to be told when conductors finish. A turn running now is announced when it finishes. The result has one entry per conductor: its note says whether it is working, idle or in another state, and whether its latest reply must be read instead of waiting for an announcement; relay it.",
+    parameters: { type: 'OBJECT', properties: { sessions: { type: 'ARRAY', items: { type: 'STRING' }, description: SESSIONS_DESC } }, required: ['sessions'] },
   },
   {
     name: 'send_to_conductor',
@@ -126,6 +127,20 @@ function requiredSession(args) {
   return v.trim();
 }
 
+const NO_SESSIONS = 'sessions is required: name each conductor by the session id from its update or from list_conductor_sessions';
+
+function requiredSessions(args) {
+  const v = args.sessions;
+  if (v === undefined || v === null) throw new ArgError(NO_SESSIONS);
+  if (!Array.isArray(v)) throw new ArgError('sessions must be a list of session ids or titles');
+  if (v.length === 0) throw new ArgError(NO_SESSIONS);
+  return v.map((e, i) => {
+    if (typeof e !== 'string') throw new ArgError(`sessions[${i}] must be a string`);
+    if (e.trim() === '') throw new ArgError(`sessions[${i}] is empty`);
+    return e.trim();
+  });
+}
+
 // A choice is usually a string, but the model sometimes sends the bare number.
 function answerEntries(args) {
   if (!Array.isArray(args.answers)) throw new ArgError('answers must be an array with one entry per question');
@@ -147,7 +162,7 @@ function answerEntries(args) {
 const HANDLERS = {
   list_conductor_sessions: (_args, service) => service.list(),
   create_conductor_session: (_args, service) => service.create(),
-  watch_conductor_session: (args, service) => service.watch({ session: requiredSession(args) }),
+  watch_conductor_session: (args, service) => service.watch({ sessions: requiredSessions(args) }),
   send_to_conductor: (args, service) => {
     if (typeof args.text !== 'string' || args.text.trim() === '') throw new ArgError('text must be a non-empty string');
     return service.send({ text: args.text, session: requiredSession(args) });
