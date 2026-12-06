@@ -20,6 +20,11 @@ export const DECLARATIONS = [
     parameters: { type: 'OBJECT', properties: {} },
   },
   {
+    name: 'watch_conductor_session',
+    description: "Start announcing the named conductor's replies without prompting or changing it. Only when the user asks to be told when a conductor finishes. A turn running now is announced when it finishes. The result's note says whether the conductor is working, idle or in another state, and whether a finished turn must be read instead of waiting for an announcement; relay it.",
+    parameters: { type: 'OBJECT', properties: { session: SESSION_PARAM }, required: ['session'] },
+  },
+  {
     name: 'send_to_conductor',
     description: 'Send a prompt to the named conductor session. Its replies are announced from then on, each when its turn finishes.',
     parameters: {
@@ -142,6 +147,7 @@ function answerEntries(args) {
 const HANDLERS = {
   list_conductor_sessions: (_args, service) => service.list(),
   create_conductor_session: (_args, service) => service.create(),
+  watch_conductor_session: (args, service) => service.watch({ session: requiredSession(args) }),
   send_to_conductor: (args, service) => {
     if (typeof args.text !== 'string' || args.text.trim() === '') throw new ArgError('text must be a non-empty string');
     return service.send({ text: args.text, session: requiredSession(args) });

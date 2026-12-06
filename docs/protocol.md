@@ -80,6 +80,7 @@ The declarations are `DECLARATIONS` in `src/tools.js`, with parameter types in G
 |---|---|
 | `list_conductor_sessions` | none |
 | `create_conductor_session` | none |
+| `watch_conductor_session` | `session` STRING (required) |
 | `send_to_conductor` | `session` STRING (required), `text` STRING (required, non-empty) |
 | `read_conductor_messages` | `session` STRING (required), `count` INTEGER (optional, 1–10), `before` STRING (optional, a `messageKey`), `messageKey` STRING (optional), `part` INTEGER (optional, from 1) |
 | `answer_conductor_question` | `session` STRING (required), `answers` ARRAY (required) of OBJECT `{choices: ARRAY<STRING>, text: STRING, note: STRING}`; entry *n* answers question *n*. A choice is an option number or its words (numbers are also accepted) |
@@ -88,7 +89,7 @@ The declarations are `DECLARATIONS` in `src/tools.js`, with parameter types in G
 
 `read_conductor_messages` argument rules (all `INVALID_ARGS`, before any host request): `part` needs `messageKey`; `messageKey` excludes `count` and `before`; `messageKey` and `before` must parse as `<seq>-<msgId>`; `part` must be an integer of at least 1.
 
-`session` is a conductor id or an exact title, case-insensitive. A missing, empty or whitespace-only `session` is `INVALID_ARGS`, and a non-string one is `INVALID_ARGS` too, both before any host request. A tool acts only on the conductor it names. `send_to_conductor`, `create_conductor_session`, `answer_conductor_question`, `approve_conductor_plan` and `reject_conductor_plan` also add that conductor to the announced set (see [Announced conductors](features.md#announced-conductors)).
+`session` is a conductor id or an exact title, case-insensitive. A missing, empty or whitespace-only `session` is `INVALID_ARGS`, and a non-string one is `INVALID_ARGS` too, both before any host request. A tool acts only on the conductor it names. `watch_conductor_session`, `send_to_conductor`, `create_conductor_session`, `answer_conductor_question`, `approve_conductor_plan` and `reject_conductor_plan` also add that conductor to the announced set (see [Announced conductors](features.md#announced-conductors)).
 
 ### Tool results
 
@@ -106,6 +107,7 @@ A session summary is `{sessionId, title, status, lastResponseAt}`. `status` is t
 |---|---|
 | `list_conductor_sessions` | `{ok:true, sessions:[summary]}` |
 | `create_conductor_session` | `{ok:true, session:summary}` |
+| `watch_conductor_session` | `{ok:true, sessionId, title, status, note}`: `status` is the run state above, read again after the baseline is set (the first row's if the conductor vanished meanwhile). `note` is one of: idle (its next finished turn is announced; `read_conductor_messages` reads its latest reply); still working, for `running`, `on a worker` and `on a job` (its reply is announced when it finishes); a turn may have just finished and may not be announced, when the conductor was not held at the lookup but is at the re-read (`read_conductor_messages` reads it); no longer listed, when the re-read finds it gone (nothing will be announced); or a neutral note for any other status (`crashed`, `spawning`, …). A re-read that fails otherwise is the usual failed result |
 | `send_to_conductor` | `{ok:true, sessionId, title, delivered:true, note:"The reply will be announced when the conductor finishes its turn."}` |
 | `read_conductor_messages` (listing) | `{ok:true, sessionId, title, messages:[{messageKey, text, totalChars, hasPlan?, planPath?, questionCount?, questionsTruncated?, questionsDropped?, truncated?}], hint?, nextBefore?}`: oldest first, each `text` ≤ `MAX_TEXT` chars (`src/hostEvents.js`). See [reading messages](#reading-messages) |
 | `read_conductor_messages` (with `messageKey`) | `{ok:true, sessionId, title, messageKey, part, parts, totalChars, text, inProgress?, hasPlan?, planPath?, questionCount?}`: `text` is part `part` of `parts`, each at most `PART_CHARS` (`src/hostEvents.js`); the parts joined are the whole message body |

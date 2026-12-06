@@ -1,5 +1,5 @@
 // Detects finished turns on the announced conductors (the ones this backend
-// has acted on, see `watch`) and publishes them as SSE `announce` events.
+// has acted on or was asked to watch, see `watch`) and publishes them as SSE `announce` events.
 // Idempotent by the turn_end's _seq together with the turn's last assistant
 // msgId: every trigger (an instances hint after which a conductor has settled
 // into a new counted turn end or shows a pending question or plan, a host /ws

@@ -3,7 +3,7 @@
 // tool-sourced question/plan, and a turn's msgId is scoped to that turn.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { truncateBody, toolAsk, lastAssistantMsgId, assistantText, newestTurnEnd, latestAskEvent, askTurnEnd, askId, renderQuestions, renderPlan, textParts } from '../src/hostEvents.js';
+import { truncateBody, toolAsk, lastAssistantMsgId, assistantText, newestTurnEnd, latestAskEvent, askTurnEnd, askId, renderQuestions, renderPlan, textParts, isWorking } from '../src/hostEvents.js';
 
 const QUESTIONS = '--- questions ---\n1. Pick one (multiSelect: false) · header: Pick\n   - Alpha: first\n   - Beta: second';
 
@@ -174,4 +174,15 @@ test('textParts breaks after a newline in the back half of the window, else hard
   assert.deepEqual(textParts(front, 10), ['abc\ndefghi', 'jklmnopqrs', 'tu']);
   for (const t of [back, front, '', 'x', '\n'.repeat(25)]) assert.equal(textParts(t, 10).join(''), t);
   assert.deepEqual(textParts('', 10), []);
+});
+
+// Invariant: a conductor counts as working exactly when its run state is running, on a worker or on a job; idle and the host's other states do not.
+test('isWorking is true for running, on a worker and on a job only', () => {
+  const row = (patch) => ({ id: 'c', status: 'idle', displayStatus: 'idle', ...patch });
+  assert.equal(isWorking(row({ status: 'turn', displayStatus: 'turn' })), true);
+  assert.equal(isWorking(row({ displayStatus: 'running' })), true);
+  assert.equal(isWorking(row({ awaitingWake: true })), true);
+  assert.equal(isWorking(row({ waitingOnJob: true })), true);
+  assert.equal(isWorking(row({})), false);
+  for (const status of ['crashed', 'exited', 'spawning']) assert.equal(isWorking(row({ status, displayStatus: status })), false, status);
 });

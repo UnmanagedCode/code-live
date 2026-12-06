@@ -342,3 +342,13 @@ test('formatAnnouncement equals the text the page injects', async () => {
     assert.equal(formatAnnouncement(a), sent[0]);
   }
 });
+
+// Invariant: the system prompt has Gemini relay the watch result's note, so a warning in it reaches the user.
+test('the system prompt has Gemini relay the note of a watch result', () => {
+  const line = SYSTEM_PROMPT.split('\n').find((l) => l.includes('call watch_conductor_session'));
+  assert.ok(line, 'a line tells Gemini when to call watch_conductor_session');
+  assert.match(line, /\bnote\b/);
+  assert.match(line, /read_conductor_messages/);
+  assert.doesNotMatch(line, /from its status/);
+  assert.equal(SYSTEM_PROMPT.split('\n').filter((l) => l.includes('call watch_conductor_session')).length, 1);
+});

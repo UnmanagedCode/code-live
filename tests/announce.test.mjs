@@ -1249,3 +1249,65 @@ test('settled asks on two announced conductors cost one list read plus one per c
   await settle(app, sse);
   assert.equal(listReads(host), 3);
 });
+
+// ---- watch_conductor_session ----
+
+// Invariant: the mid-turn baseline marks only finished turns handled, so the turn in flight is announced when it ends.
+test('watching a mid-turn conductor announces the turn in flight when it ends', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-b': [reply('old reply'), { kind: 'turn_end' }] } });
+  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-b' });
+  assert.equal(r.status, 'running');
+  await afterWatchPass(app);
+  assert.deepEqual(await drain(app, sse), []);
+  host.finishTurn('cond-b', 'done now');
+  assert.equal((await sse.next('announce')).data.text, 'done now');
+  assert.deepEqual((await drain(app, sse)).map((a) => a.text), ['done now']);
+});
+
+// Invariant: a turn held on a worker, a job or subagents is announced when it settles, not marked handled by the watch.
+for (const [field, busy, label] of [['awaitingWake', true, 'on a worker'], ['waitingOnJob', true, 'on a job'], ['displayStatus', 'running', 'running']]) {
+  test(`watching a conductor whose turn is held (${field} is ${busy}) announces that turn when it settles`, async (t) => {
+    const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-a': [reply('old reply'), { kind: 'turn_end' }] } });
+    streamTurn(host, 'r1', 'the held turn');
+    host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10, [field]: busy });
+    const r = await callTool(app, 'watch_conductor_session', { session: 'cond-a' });
+    assert.equal(r.status, label);
+    assert.equal(cursor(app).lastHandledTurnSeq, -1);
+    await hint(host, app, sse);
+    assert.deepEqual(announces(sse), []);
+    host.setRow('cond-a', { [field]: field === 'displayStatus' ? 'idle' : false });
+    await hint(host, app, sse);
+    assert.deepEqual(announces(sse).map((a) => a.text), ['the held turn']);
+  });
+}
+
+// Invariant: the held baseline never depends on a bounded events read, so a single turn_end past a full page is still announced on settle.
+test('a held conductor whose only turn_end lies past a full events page is announced on settle', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [] });
+  host.addEvent('cond-a', { kind: 'message_start', msgId: 'big' });
+  for (let i = 0; i < 520; i++) host.addEvent('cond-a', { kind: 'tool_use', msgId: 'big', blockIdx: 1, toolUseId: `u${i}`, name: 'Bash', input: {} });
+  host.addEvent('cond-a', { kind: 'assistant_message', msgId: 'big', blockIdx: 0, message: { content: [{ type: 'text', text: 'the long held turn' }] } });
+  host.addEvent('cond-a', { kind: 'turn_end', isError: false, stopReason: 'end_turn' });
+  host.setRow('cond-a', { status: 'idle', liveTurnEnds: 1, lastResponseAt: 10, awaitingWake: true });
+  const reads = eventReads(host);
+  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-a' });
+  assert.equal(r.status, 'on a worker');
+  assert.equal(eventReads(host), reads, 'the tool call reads no events');
+  assert.equal(cursor(app).lastHandledTurnSeq, -1);
+  await afterWatchPass(app);
+  host.setRow('cond-a', { awaitingWake: false });
+  await hint(host, app, sse);
+  assert.deepEqual(announces(sse).map((a) => a.text), ['the long held turn']);
+});
+
+// Invariant: an idle conductor's past turns stay silent; only a turn that ends after the watch is announced.
+test('watching an idle settled conductor announces nothing until a later turn ends', async (t) => {
+  const { host, app, sse } = await setup(t, { watch: [], events: { 'cond-a': [reply('past reply'), { kind: 'turn_end' }] } });
+  const r = await callTool(app, 'watch_conductor_session', { session: 'cond-a' });
+  assert.equal(r.status, 'idle');
+  await afterWatchPass(app);
+  assert.deepEqual(await drain(app, sse), []);
+  host.finishTurn('cond-a', 'a later turn');
+  assert.equal((await sse.next('announce')).data.text, 'a later turn');
+  assert.deepEqual((await drain(app, sse)).map((a) => a.text), ['a later turn']);
+});
