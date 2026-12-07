@@ -16,10 +16,9 @@ export const SERVED_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*\.(html|js|css)$/;
 // The dist directories that are served: the root and Vite's assets/.
 const SERVED_DIRS = ['', 'assets'];
 
-export function securityHeaders(geminiWsUrl) {
-  const geminiOrigin = new URL(geminiWsUrl).origin;
+export function securityHeaders() {
   return {
-    'content-security-policy': `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self' ${geminiOrigin}; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`,
+    'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
     'cache-control': 'no-store',

@@ -1,5 +1,6 @@
-// Pins: every response (static, API, 404, 503, 500, SSE) carries the exact CSP
-// and the nosniff / no-referrer / no-store headers; the built UI is served only
+// Pins: every response (static, API, 404, 503, 500, 400, SSE) carries the exact
+// CSP, whose connect-src is 'self' only, and the nosniff / no-referrer /
+// no-store headers; the removed token, tool and voice paths are gone; the built UI is served only
 // from the dist root and assets/ under the served-name rule, with no SPA
 // fallback; an unbuilt UI answers its page with a plain-text 503 while the API
 // stays up; and request bodies are gated by content type, size and JSON validity.
@@ -40,7 +41,7 @@ function sseHeaders(url) {
   });
 }
 
-const cspFor = (gemini) => `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self' ${gemini.base.replace('http://', 'ws://')}; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`;
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
 function assertSecurityHeaders(r, csp, what) {
   const get = (h) => (r.headers.get ? r.headers.get(h) : r.headers[h]);
@@ -50,11 +51,11 @@ function assertSecurityHeaders(r, csp, what) {
   assert.equal(get('cache-control'), 'no-store', what);
 }
 
-test('security headers on every kind of response', async (t) => {
-  const { gemini, app } = await setup(t);
-  const csp = cspFor(gemini);
+test("the CSP connect-src is 'self' only on every response class", async (t) => {
+  const { app } = await setup(t);
+  const csp = CSP;
   const probes = [['/'], ['/assets/index-Ab_1-z.js'], ['/mic-worklet.js'], ['/api/health'], ['/nope'], ['/pluginBridge.js'],
-    ['/api/token', { method: 'POST', body: { model: 'x' } }]];
+    ['/api/settings/voice', { method: 'PUT', body: { voice: 'nope' } }]];
   for (const [p, init] of probes) assertSecurityHeaders(await req(`${app.url}${p}`, init), csp, p);
   const sse = await sseHeaders(`${app.url}/api/events`);
   assert.equal(sse.headers['content-security-policy'], csp);
@@ -63,11 +64,17 @@ test('security headers on every kind of response', async (t) => {
   assert.match(sse.headers['content-type'], /^text\/event-stream/);
 });
 
-test('the production CSP allows only the Gemini Live origin', async () => {
-  const { securityHeaders } = await import('../src/http.js');
-  const { loadConfig } = await import('../src/config.js');
-  const c = loadConfig({ CONDUCTOR_PLUGIN_DATA_DIR: '/r/code-live', CONDUCTOR_URL: 'http://127.0.0.1:1' });
-  assert.match(securityHeaders(c.geminiWsUrl)['content-security-policy'], /connect-src 'self' wss:\/\/generativelanguage\.googleapis\.com;/);
+test('the removed paths are gone', async (t) => {
+  const { app } = await setup(t);
+  assert.equal((await req(`${app.url}/api/token`, { method: 'POST', body: { model: 'gemini-4-live' } })).status, 404);
+  assert.equal((await req(`${app.url}/api/tools/call`, { method: 'POST', body: { name: 'list_conductor_sessions' } })).status, 404);
+  const voice = await new Promise((resolve, reject) => {
+    const r = http.request(`${app.url}/api/voice`, { headers: { Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Version': '13' } }, (res) => { res.resume(); resolve(res.statusCode); });
+    r.on('upgrade', (res, socket) => { socket.destroy(); resolve(res.statusCode); });
+    r.on('error', reject);
+    r.end();
+  });
+  assert.equal(voice, 404, 'the /api/voice upgrade');
 });
 
 test('health, static content types and 404s', async (t) => {
@@ -107,9 +114,9 @@ test('an unbuilt UI answers its page with a plain-text 503 and keeps the API up'
   await fs.mkdir(path.join(empty, 'assets'));
   await fs.writeFile(path.join(empty, 'assets', 'index-Ab.js'), '/* orphan */');
   for (const distDir of [path.join(empty, 'missing'), empty]) {
-    const { gemini, app } = await setup(t, { distDir });
+    const { app } = await setup(t, { distDir });
     assert.equal(app.deps.uiBuilt, false);
-    const csp = cspFor(gemini);
+    const csp = CSP;
     for (const p of ['/', '/index.html']) {
       const r = await req(`${app.url}${p}`);
       assert.equal(r.status, 503, p);
@@ -129,34 +136,34 @@ test('an unbuilt UI answers its page with a plain-text 503 and keeps the API up'
 
 test('a 500 carries the security headers too', async (t) => {
   // A corrupt preferences.json makes GET /api/settings fail with STORE_CORRUPT.
-  const { gemini, app } = await setup(t);
+  const { app } = await setup(t);
   await app.deps.prefs.setVoice('Kore');
   await fs.writeFile(app.deps.prefs.file, '{"voice":"Nope"}');
   const r = await req(`${app.url}/api/settings`);
   assert.equal(r.status, 500);
   assert.equal(r.json.code, 'STORE_CORRUPT');
-  assertSecurityHeaders(r, cspFor(gemini), '500');
+  assertSecurityHeaders(r, CSP, '500');
 });
 
 test('JSON body gates: 415, 413, 400', async (t) => {
   const { app } = await setup(t);
-  const url = `${app.url}/api/tools/call`;
-  let r = await req(url, { method: 'POST', raw: 'name=x', headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+  const url = `${app.url}/api/settings/voice`;
+  let r = await req(url, { method: 'PUT', raw: 'voice=x', headers: { 'content-type': 'application/x-www-form-urlencoded' } });
   assert.equal(r.status, 415);
   assert.equal(r.json.code, 'UNSUPPORTED_MEDIA_TYPE');
-  r = await req(url, { method: 'POST', raw: JSON.stringify({ name: 'x', pad: 'a'.repeat(70 * 1024) }), headers: { 'content-type': 'application/json' } });
+  r = await req(url, { method: 'PUT', raw: JSON.stringify({ voice: 'x', pad: 'a'.repeat(70 * 1024) }), headers: { 'content-type': 'application/json' } });
   assert.equal(r.status, 413);
-  r = await req(url, { method: 'POST', raw: '{nope', headers: { 'content-type': 'application/json' } });
+  r = await req(url, { method: 'PUT', raw: '{nope', headers: { 'content-type': 'application/json' } });
   assert.equal(r.status, 400);
   assert.equal(r.json.code, 'INVALID_JSON');
-  r = await req(url, { method: 'POST', raw: '[1]', headers: { 'content-type': 'application/json' } });
+  r = await req(url, { method: 'PUT', raw: '[1]', headers: { 'content-type': 'application/json' } });
   assert.equal(r.status, 400);
 });
 
 test('a malformed request target is a 400 and the server keeps serving', async (t) => {
-  const { gemini, app } = await setup(t);
+  const { app } = await setup(t);
   const port = new URL(app.url).port;
-  const csp = (await req(`${app.url}/api/health`)).headers.get('content-security-policy');
+  const csp = CSP;
   for (const target of ['//', '///', '//?x=1']) {
     const r = await rawGet(port, target);
     assert.equal(r.status, 400, target);
@@ -166,7 +173,6 @@ test('a malformed request target is a 400 and the server keeps serving', async (
     assert.equal(r.headers['referrer-policy'], 'no-referrer');
     assert.equal(r.headers['cache-control'], 'no-store');
   }
-  assert.ok(csp.includes(gemini.base.replace('http://', 'ws://')));
   const health = await req(`${app.url}/api/health`);
   assert.equal(health.status, 200);
   assert.deepEqual(health.json, { ok: true });

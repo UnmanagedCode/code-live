@@ -1,8 +1,9 @@
-// Pins: POST /api/token mints a single-use ephemeral token whose locked setup
-// matches each pinned model's verified requirements, with the key sent only
-// in the x-goog-api-key header and upstream errors scrubbed of it. The saved
-// voice and custom instructions are folded into that setup at every mint
-// (resumes included), and with neither set the setup is unchanged.
+// Pins: createGemini().mintToken (the live hub's only way to Gemini) mints a
+// single-use ephemeral token whose locked setup matches each pinned model's
+// verified requirements, with the key sent only in the x-goog-api-key header
+// and upstream errors scrubbed of it. The saved voice and custom instructions
+// are folded into that setup at every mint (resumes included), and with
+// neither set the setup is unchanged.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MODELS } from '../src/models.js';
@@ -22,7 +23,14 @@ async function setup(t, { key = true } = {}) {
   return { gemini, app };
 }
 
-const mint = (app, body) => req(`${app.url}/api/token`, { method: 'POST', body });
+// One mint through the backend's own client, as {status, json} (an error's status and {code, error}).
+async function mint(app, { model, resumeHandle } = {}) {
+  try {
+    return { status: 200, json: await app.deps.gemini.mintToken({ modelId: model, resumeHandle }) };
+  } catch (e) {
+    return { status: e.status, json: { code: e.code, error: e.message }, text: String(e.message) };
+  }
+}
 
 test('the catalog is exactly the four pinned models', () => {
   assert.deepEqual(MODELS.map((m) => m.id), ['gemini-4-live', 'gemini-3.8-live', 'gemini-3.8-live-extended-thinking', 'gemini-3.1-flash-live-preview']);
@@ -136,12 +144,11 @@ test('a resume mint carries the saved voice and instructions', async (t) => {
   assert.equal(sent.systemInstruction.parts[0].text, composeSystemPrompt('Be brief.'));
 });
 
-test('a corrupt preferences.json fails the mint with 500 STORE_CORRUPT and sends nothing to Gemini', async (t) => {
+test('a corrupt preferences.json fails the mint with STORE_CORRUPT and sends nothing to Gemini', async (t) => {
   const { gemini, app } = await setup(t);
   await app.deps.prefs.setVoice('Kore');
   await fs.writeFile(app.deps.prefs.file, '{"voice":"Nope"}');
   const r = await mint(app, { model: 'gemini-3.8-live' });
-  assert.equal(r.status, 500);
   assert.equal(r.json.code, 'STORE_CORRUPT');
   assert.equal(gemini.requests.length, 0);
 });

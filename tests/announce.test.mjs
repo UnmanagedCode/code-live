@@ -47,9 +47,13 @@ test('a turn end shown by the instances hint announces the last text reply', asy
   const end = host.addEvent('cond-a', { kind: 'turn_end', isError: false });
   host.endTurn('cond-a');
   const ev = await sse.next('announce');
-  assert.deepEqual(ev.data, { sessionId: 'cond-a', title: 'Alpha plan', text: 'Done: all green', turnSeq: end._seq, isError: false, ask: null });
+  const { id, ...payload } = ev.data;
+  assert.deepEqual(payload, { sessionId: 'cond-a', title: 'Alpha plan', text: 'Done: all green', turnSeq: end._seq, isError: false, ask: null });
+  assert.match(id, /^a-[0-9a-f]+-\d+$/, 'each update carries its own id');
   assert.match(ev.id, /^[0-9a-f]+-\d+$/);
   assert.equal(cursor(app).lastHandledTurnSeq, end._seq);
+  host.finishTurn('cond-a', 'next');
+  assert.notEqual((await sse.next('announce')).data.id, id, 'ids are unique per update');
 });
 
 test('conductors never acted on, and duplicate notifications, are not announced', async (t) => {

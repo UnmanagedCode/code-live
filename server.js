@@ -2,6 +2,7 @@
 // built frontend (frontend/dist). Feature logic lives in src/.
 import http from 'node:http';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './src/config.js';
 import { migrateLegacyStore } from './src/migrateLegacyStore.js';
@@ -16,8 +17,8 @@ import { createAnnouncer } from './src/announcer.js';
 import { createConductorService } from './src/conductor.js';
 import { createSseHub } from './src/sse.js';
 import { callTool } from './src/tools.js';
-import { createVoiceBridge } from './src/voiceBridge.js';
-import { createVoiceUpgrade } from './src/voiceUpgrade.js';
+import { createLiveHub } from './src/liveHub.js';
+import { createLiveUpgrade } from './src/liveUpgrade.js';
 import { securityHeaders, sendJson, sendText, readJsonBody, loadStaticFiles, sendStatic } from './src/http.js';
 import { ROUTES } from './src/routes.js';
 
@@ -25,24 +26,25 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, 'frontend', 'dist');
 const NOT_BUILT = 'UI not built — run npm install';
 
-const STATUS_BY_CODE = {
-  INVALID_KEY: 400, INVALID_ARGS: 400, UNKNOWN_MODEL: 400, UNKNOWN_VOICE: 400, INVALID_PROMPT: 400, NO_API_KEY: 409,
-  GEMINI_ERROR: 502, HOST_UNAVAILABLE: 502, HOST_HTTP_ERROR: 502, STORE_CORRUPT: 500,
-};
+const STATUS_BY_CODE = { INVALID_KEY: 400, UNKNOWN_VOICE: 400, INVALID_PROMPT: 400, STORE_CORRUPT: 500 };
 
-// `opts` injects test seams: fetch, clock, link timings, the dist directory and the voice endpoint bridge/upgrade options.
+// `opts` injects test seams: fetch, clock, link timings, the dist directory and the live hub/upgrade options.
 export async function buildDeps(config, opts = {}) {
   const keyStore = createKeyStore({ dir: config.dataDir });
   const prefs = createPrefsStore({ dir: config.dataDir });
   const state = createStateStore({ dir: config.dataDir });
   await state.load();
-  const headers = securityHeaders(config.geminiWsUrl);
+  const headers = securityHeaders();
   const sse = createSseHub({ headers, ...(opts.sse ?? {}) });
-  // `voice` is created below, after the collaborators it needs; conductor updates reach it through here.
-  let voice;
+  // `hub` is created below, after the collaborators it needs; conductor updates reach it through here.
+  // Each update gets an id, so a page that receives it over both the SSE and the live socket shows it once.
+  let hub;
+  const announceBoot = randomBytes(4).toString('hex');
+  let announced = 0;
   const publish = (event, data) => {
-    sse.publish(event, data);
-    if (event === 'announce') voice.announce(data);
+    const payload = event === 'announce' ? { id: `a-${announceBoot}-${++announced}`, ...data } : data;
+    sse.publish(event, payload);
+    if (event === 'announce') hub.announce(payload);
   };
   const api = createCcApi({ baseUrl: config.conductorUrl, ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) });
   const link = createCcLink({ url: config.hostWsUrl, ...(opts.link ?? {}) });
@@ -50,17 +52,17 @@ export async function buildDeps(config, opts = {}) {
   const announcer = createAnnouncer({ api, link, state, publish });
   const service = createConductorService({ api, link, announcer, hostMcp });
   const gemini = createGemini({ base: config.geminiBase, wsUrl: config.geminiWsUrl, keyStore, prefsStore: prefs, ...(opts.now ? { now: opts.now } : {}), ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) });
-  voice = createVoiceBridge({
+  hub = createLiveHub({
     mintToken: (modelId, resumeHandle) => gemini.mintToken({ modelId, resumeHandle }),
     callTool: (name, args) => callTool(name, args, service),
-    ...(opts.voice ?? {}),
+    ...(opts.live ?? {}),
   });
-  const voiceUpgrade = createVoiceUpgrade({ bridge: voice, ...(opts.voiceUpgrade ?? {}) });
+  const liveUpgrade = createLiveUpgrade({ hub, ...(opts.liveUpgrade ?? {}) });
   link.on('open', () => publish('host', { connected: true }));
   link.on('close', () => publish('host', { connected: false }));
   const distDir = opts.distDir ?? DIST_DIR;
   const { files: staticFiles, built: uiBuilt } = await loadStaticFiles(distDir);
-  return { config, headers, keyStore, prefs, state, sse, api, hostMcp, link, announcer, service, gemini, voice, voiceUpgrade, distDir, staticFiles, uiBuilt };
+  return { config, headers, keyStore, prefs, state, sse, api, hostMcp, link, announcer, service, gemini, hub, liveUpgrade, distDir, staticFiles, uiBuilt };
 }
 
 export function createServer(deps) {
@@ -98,7 +100,7 @@ export function createServer(deps) {
       sendJson(res, status ?? 500, status ? { error: e.message, code: e.code } : { error: 'internal error', code: 'INTERNAL_ERROR' }, headers);
     }
   });
-  server.on('upgrade', (req, socket, head) => deps.voiceUpgrade.handle(req, socket, head));
+  server.on('upgrade', (req, socket, head) => deps.liveUpgrade.handle(req, socket, head));
   return server;
 }
 
@@ -136,7 +138,7 @@ export async function start(env = process.env) {
   process.once('SIGTERM', () => {
     deps.link.stop();
     deps.sse.closeAll();
-    deps.voiceUpgrade.closeAll();
+    deps.liveUpgrade.closeAll();
     server.close(() => process.exit(0));
   });
   return { server, deps };

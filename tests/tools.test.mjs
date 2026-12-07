@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { startFakeHost } from './fakes/fakeHost.mjs';
 import { DECLARATIONS, MAX_WATCH_SESSIONS } from '../src/tools.js';
 import { PART_CHARS, MAX_TEXT } from '../src/hostEvents.js';
-import { startApp, callTool, req, CONDUCTOR_A, CONDUCTOR_B, WORKER } from './helpers.mjs';
+import { startApp, callTool, CONDUCTOR_A, CONDUCTOR_B, WORKER } from './helpers.mjs';
 
 async function setup(t, { instances = [CONDUCTOR_A, CONDUCTOR_B, WORKER], events } = {}) {
   const host = await startFakeHost({ instances, events });
@@ -466,8 +466,6 @@ test('argument validation and unknown tools', async (t) => {
   assert.equal((await callTool(app, 'rm_rf', {})).code, 'UNKNOWN_TOOL');
   assert.equal((await callTool(app, 'toString', {})).code, 'UNKNOWN_TOOL');
   assert.equal(host.prompts.length, 0);
-  const bad = await req(`${app.url}/api/tools/call`, { method: 'POST', body: { name: 3 } });
-  assert.equal(bad.status, 400);
 });
 
 test('host ack failures surface as tool errors', async (t) => {

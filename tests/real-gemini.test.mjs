@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { loadConfig } from '../src/config.js';
 import { createGemini } from '../src/gemini.js';
 import { MODELS } from '../src/models.js';
-import { createLiveSession } from '../frontend/src/lib/liveSession.js';
+import { createLiveSession } from '../src/liveSession.js';
 import { CONNECT_ONLY } from './helpers.mjs';
 
 const RUN = process.env.RUN_REAL_GEMINI === '1';
