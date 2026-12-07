@@ -2,9 +2,11 @@
 // each session gets one divider when the page first sees it; a catch-up of that
 // session replaces its section (divider and everything after) with the
 // backend's history, keeps earlier sessions, and says how many entries were
-// dropped; transcript chunks merge per speaker until a turn ends; tool frames,
-// log lines, announcements and `ended` reasons map to their entries; malformed
-// frames add nothing.
+// dropped; transcript chunks merge per speaker until a turn ends or anything
+// else is added, an update frame included even when its copy is already shown;
+// a catch-up's bubbles are closed except one marked `open`, which the next live
+// chunk continues; tool frames, log lines, announcements and `ended` reasons
+// map to their entries; malformed frames add nothing.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSessionView } from '../frontend/src/lib/sessionView.js';
@@ -46,6 +48,32 @@ test('transcript chunks merge per speaker until a turn ends or is interrupted', 
   view.handle({ type: 'interrupted' });
   view.handle({ type: 'transcript', role: 'model', text: 'After' });
   assert.deepEqual(shape().slice(1), [['you', 'Hi there'], ['gemini', 'Hello.'], ['gemini', 'Next'], ['gemini', 'After']]);
+});
+
+test('an update frame ends the bubble even when its update is already shown', () => {
+  const { view, announcements, shape } = setup();
+  const a = { id: 'a-1', sessionId: 'c', title: 'Alpha', text: 'done', ask: null };
+  view.state(session('a'));
+  view.handle({ type: 'transcript', role: 'model', text: 'one' });
+  announcements.show(a);
+  view.handle({ type: 'transcript', role: 'model', text: 'two' });
+  view.handle({ type: 'announce', ...a });
+  view.handle({ type: 'transcript', role: 'model', text: 'three' });
+  assert.deepEqual(shape().slice(1), [['gemini', 'one'], ['conductor', 'done'], ['gemini', 'two'], ['gemini', 'three']]);
+});
+
+test("a catch-up closes its bubbles except the one marked open, which the next live chunk continues", () => {
+  const { view, shape } = setup();
+  const a = session('a');
+  view.state(a);
+  view.catchup({ type: 'catchup', sessionId: 'a', dropped: 0, entries: [
+    { kind: 'model', text: 'closed' },
+    { kind: 'model', text: 'also closed' },
+    { kind: 'user', text: 'mid', open: true },
+  ] }, a);
+  view.handle({ type: 'transcript', role: 'user', text: 'dle' });
+  view.handle({ type: 'transcript', role: 'model', text: 'reply' });
+  assert.deepEqual(shape().slice(1), [['gemini', 'closed'], ['gemini', 'also closed'], ['you', 'middle'], ['gemini', 'reply']]);
 });
 
 test('tool frames, log lines and announcements map to their entries', () => {

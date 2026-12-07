@@ -368,7 +368,7 @@ test('one controller opens one EventSource on api/events and one socket on its l
   await control(t);
   t.c.stop();
   assert.equal(t.eventSources.length, 1);
-  assert.deepEqual(t.fetches.filter((k) => !k.startsWith('GET ')), []);
+  assert.deepEqual([...new Set(t.fetches)].sort(), ['GET api/models', 'GET api/settings', 'GET api/voices'], 'only the settings reads; no token');
 });
 
 test('a conductor update over the event stream and the live socket shows once', async () => {

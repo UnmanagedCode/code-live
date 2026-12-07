@@ -59,7 +59,12 @@ export function createLiveSession({
     const tok = await api.mintToken(model, resumeHandle);
     if (gen !== generation) throw new Error('superseded');
     return new Promise((resolve, reject) => {
-      const sock = new WebSocketImpl(tok.wsUrl + '?access_token=' + encodeURIComponent(tok.token));
+      let sock;
+      // A constructor error may quote the URL, and with it the token: none of it is surfaced.
+      try { sock = new WebSocketImpl(tok.wsUrl + '?access_token=' + encodeURIComponent(tok.token)); } catch {
+        reject(new Error('Could not open the Gemini Live connection.'));
+        return;
+      }
       sock.binaryType = 'arraybuffer';
       pending = sock;
       let ready = false;

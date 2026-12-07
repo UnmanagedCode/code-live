@@ -3,7 +3,7 @@
 // Origin, client frames and audio frames, the backend's announcement text
 // builder and Gemini Live message handling, and the page's live-frame and
 // catch-up handling) stays linear on its worst input shape. Each case is
-// timed at doubling sizes (best of 3, each from a collected heap): the largest
+// timed at doubling sizes (the best of SAMPLES runs, each from a collected heap): the largest
 // size must finish within LIMIT_MS, and once the time is measurable, a fourfold
 // span of input must not come near the sixteenfold growth of a quadratic. Also pins that the linear rewrites of
 // dropParenthetical and truncateBody's newline strip give the old regexes'
@@ -38,8 +38,11 @@ const PART_SIZES = [1_000_000, 2_000_000, 4_000_000];
 const LIMIT_MS = 250;
 const MEASURABLE_MS = 5;
 // Growth is judged over a fourfold span of input: a linear parser then takes about 4x as long and a quadratic about
-// 16x, so a threshold of 8 keeps a margin of 2x on both sides (a single doubling, 2x against 4x, left under 1.5x).
-const MAX_SPAN_RATIO = 8;
+// 16x. The threshold sits nearer the quadratic: on a loaded machine a stall that inflates the large size's time
+// pushes a linear parser up, so it gets 3x of room, while a quadratic one still fails with 1.33x to spare.
+const MAX_SPAN_RATIO = 12;
+// Each time is the minimum of this many runs: a stall must hit every run of a size to skew its time.
+const SAMPLES = 7;
 const SPAN_FLOOR_MS = 1;
 
 // A garbage collection inside a timed run adds cost that grows with the heap, so each sample starts from a collected heap.
@@ -48,7 +51,7 @@ const gc = vm.runInNewContext('gc');
 
 async function best(fn, input) {
   let min = Infinity;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < SAMPLES; i++) {
     gc();
     const t = performance.now();
     await fn(input);

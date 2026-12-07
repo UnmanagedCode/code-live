@@ -107,7 +107,7 @@ Only conductors code-live has acted on or been asked to watch are announced; eve
 - **Several conductors finishing together** are announced one after another, each as its own update with its own session id. None is dropped or merged.
 - An announcement that ends on a question or plan has `· question` or `· plan` after the title in its transcript label, and a final line for Gemini (`AWAITING ANSWER` or `AWAITING PLAN APPROVAL`, naming the tool to call and the session id) that is not shown in the transcript.
 - An announcement arriving while a session exists but no device controls it, or Gemini is reconnecting, is spoken once a device controls a `live` session again: the `MAX_QUEUED_ANNOUNCEMENTS` newest (`src/liveHub.js`), in order, preceded by a spoken note when older ones were dropped. With no session it is shown only, never spoken later.
-- An update reaches a page over both its event stream and its live connection; the page shows it once.
+- An update reaches a page over its event stream, its live connection and a mid-session catch-up; the page shows it exactly once, whatever order they arrive in.
 
 ## Answering and approving by voice
 

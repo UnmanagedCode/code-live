@@ -46,6 +46,8 @@ export function originAllowed(headers) {
 // Never throws. `client` is null when absent; a label that fails CLIENT_LABEL_RE, or a
 // repeated `client`, is refused 400 so no unchecked value hides behind a valid one.
 export function parseLiveRequest(req) {
+  // Origin-form only: a target with an authority (`//host/…`, `http://host/…`) is refused whatever its path.
+  if (typeof req.url !== 'string' || !req.url.startsWith('/') || req.url.startsWith('//')) return { ok: false, status: 400 };
   let url;
   try {
     url = new URL(req.url, 'http://localhost');

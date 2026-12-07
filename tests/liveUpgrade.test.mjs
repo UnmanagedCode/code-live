@@ -1,7 +1,8 @@
 // Pins the live endpoint's transport (src/liveUpgrade.js, src/liveProtocol.js):
 // the upgrade gate admits an upgrade with no Origin or with an Origin equal to
-// its Host and refuses any other Origin 403, a bad `client` label 400 and a
-// wrong path 404, all before the hub sees anything; the hub refuses a device
+// its Host and refuses any other Origin 403, a bad `client` label 400, a
+// target that is not origin-form (a single leading `/`) 400 and a wrong path
+// 404, all before the hub sees anything; the hub refuses a device
 // past MAX_DEVICES with 1013; a consumer with too much unsent data is closed
 // 4508; a peer that misses a pong is dropped; shutdown closes 1001 and
 // terminates a peer that never finishes closing.
@@ -117,6 +118,14 @@ test('a wrong path is 404, /api/voice included, and a plain GET of /api/live is 
     r.end();
   });
   assert.equal(malformed, 400, 'ws answers a handshake without Sec-WebSocket-Key');
+});
+
+test('a target with an authority, or not starting with a single /, is refused 400 whatever its path', () => {
+  const headers = { host: 'evil.com' };
+  for (const url of ['//evil.com/api/live', 'http://evil.com/api/live', 'https://evil.com/api/live?client=x', 'api/live', '*', '', undefined]) {
+    assert.deepEqual(parseLiveRequest({ url, headers }), { ok: false, status: 400 }, String(url));
+  }
+  assert.deepEqual(parseLiveRequest({ url: '/api/live', headers }), { ok: true, client: null });
 });
 
 test('a target that does not parse is refused 400 and the server keeps serving', async (t) => {

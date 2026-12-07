@@ -17,6 +17,9 @@ import { MAX_LOG_ENTRIES } from '../src/sessionLog.js';
 import { startFakeGemini } from './fakes/fakeGemini.mjs';
 import { startFakeHost } from './fakes/fakeHost.mjs';
 import { startApp, req, liveClient, callTool, waitFor, SENTINEL_KEY, CONDUCTOR_A, WORKER } from './helpers.mjs';
+import { createTranscriptStore } from '../frontend/src/lib/transcriptStore.js';
+import { createAnnouncementLog } from '../frontend/src/lib/announcements.js';
+import { createSessionView } from '../frontend/src/lib/sessionView.js';
 
 // Every test waits on sockets and events; a regression must fail fast instead of hanging.
 const test = (name, fn) => nodeTest(name, { timeout: 15000 }, fn);
@@ -730,6 +733,116 @@ test('Gemini-side resumption keeps the session, the devices and the controller',
   assert.deepEqual(controllerOf([a, b]), [a]);
   a.sendAudio(pcm(3200));
   await s1.next((m) => m.realtimeInput?.audio);
+});
+
+test('a viewer that leaves mid-session changes nothing: the controller keeps its role and epoch, no grace starts, Stop still ends', async (t) => {
+  const timers = fakeTimers();
+  const { gemini, connect } = await setup(t, { live: { timers } });
+  const a = await connect();
+  const b = await connect();
+  const c = await connect();
+  await startOn(gemini, a, [b, c]);
+  const before = a.lastState();
+  const n = logs.length;
+  c.ws.close();
+  await waitFor(() => logs.slice(n).some((l) => l.startsWith('live: device left')), { what: 'the hub saw the viewer leave' });
+  const s = gemini.sessions[0];
+  await barrier(s, [a, b]);
+  assert.deepEqual(a.lastState(), before, 'no new state: same controller, same epoch');
+  assert.equal(b.lastState().session.hasController, true);
+  assert.equal(timers.pending(), 0, 'no grace timer');
+  a.send({ type: 'stop' });
+  for (const d of [a, b]) await d.json('ended', (x) => x.reason === 'stopped');
+});
+
+test('updates announced while Gemini reconnects are spoken once the session is live again', async (t) => {
+  const { gemini, app, connect, gate } = await setup(t);
+  const a = await connect();
+  const s0 = await startOn(gemini, a);
+  gate.hold();
+  s0.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
+  s0.send({ goAway: { timeLeft: '1s' } });
+  await a.json('state', (x) => x.session?.phase === 'reconnecting');
+  app.deps.hub.announce(announcement(1));
+  gate.release();
+  const s1 = await gemini.session(1);
+  await a.json('state', isLiveState);
+  await waitFor(() => textMsgs(s1).includes(formatAnnouncement(announcement(1))), { what: 'the queued update spoken after the resume', timeoutMs: 3000 });
+  assert.equal(textMsgs(s0).includes(formatAnnouncement(announcement(1))), false, 'not sent to the closing socket');
+});
+
+// The page's rendering of a device's frames, in order: what a live viewer, or a catch-up, shows.
+function render(d) {
+  const transcript = createTranscriptStore();
+  const view = createSessionView({ transcript, announcements: createAnnouncementLog(transcript) });
+  let session = null;
+  for (const { binary, data } of d.frames) {
+    if (binary) continue;
+    if (data.type === 'state') { session = data.session; view.state(session); }
+    else if (data.type === 'catchup') view.catchup(data, session);
+    else view.handle(data);
+  }
+  return transcript.getIds().map((id) => transcript.getEntry(id)).map((e) => [e.kind, e.kind === 'divider' ? 'divider' : e.body]);
+}
+
+test('a catch-up renders as the live session did: interleaved speakers, a tool call, an update, and a bubble still open', async (t) => {
+  const { gemini, app, connect } = await setup(t);
+  const a = await connect();
+  const s = await startOn(gemini, a);
+  const say = (role, text) => s.send({ serverContent: { [role === 'user' ? 'inputTranscription' : 'outputTranscription']: { text } } });
+  say('user', 'Hel'); say('user', 'lo'); say('model', 'Hi'); say('user', ' there'); say('model', ' you');
+  s.send({ toolCall: { functionCalls: [{ id: 'c1', name: 'list_conductor_sessions', args: {} }] } });
+  await s.next((m) => m.toolResponse);
+  say('model', 'Two sessions.');
+  app.deps.hub.announce(announcement(1));
+  say('model', 'And an update');
+  s.send({ serverContent: { turnComplete: true } });
+  say('user', 'Read it');
+  say('model', 'It says');
+  await barrier(s, [a]);
+  say('model', ' mid-sen');
+  await a.json('transcript', (x) => x.text === ' mid-sen');
+  const b = await connect();
+  await b.json('catchup');
+  say('model', 'tence.');
+  say('user', 'ok');
+  for (const d of [a, b]) await d.json('transcript', (x) => x.text === 'ok');
+  const live = render(a);
+  assert.deepEqual(render(b), live);
+  assert.deepEqual(live.filter(([k]) => k === 'gemini').at(-1), ['gemini', ' mid-sentence.'], 'the joiner continued the open bubble');
+});
+
+test('a Live connection that cannot be opened leaks neither the token nor the Gemini URL: a failed connect ends the session, a failed resume attempt is retried', async (t) => {
+  for (const throwOn of [1, 2]) {
+    let built = 0;
+    class Throwing extends globalThis.WebSocket {
+      constructor(url) {
+        if (++built === throwOn) throw new Error(`Unexpected server response at ${url}`);
+        super(url);
+      }
+    }
+    const { gemini, connect } = await setup(t, { live: { WebSocketImpl: Throwing } });
+    const a = await connect();
+    const n = logs.length;
+    a.send({ type: 'start', model: MODEL });
+    if (throwOn === 1) {
+      const ended = await a.json('ended');
+      assert.deepEqual([ended.reason, ended.detail], ['failed', 'Could not open the Gemini Live connection.']);
+    } else {
+      await a.json('state', isLiveState);
+      gemini.sessions[0].send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
+      gemini.sessions[0].send({ goAway: { timeLeft: '1s' } });
+      await a.json('state', (x) => x.session?.phase === 'reconnecting');
+      await gemini.session(1);
+      await waitFor(() => isLiveState(a.lastState()), { what: 'live again after the failed attempt', timeoutMs: 5000 });
+      assert.equal(built, 3, 'the throwing attempt was retried');
+    }
+    const geminiHost = new URL(gemini.base).host;
+    const seen = [...a.frames.filter((f) => !f.binary).map((f) => JSON.stringify(f.data)), ...logs.slice(n)];
+    for (const text of seen) {
+      for (const leak of ['access_token', 'auth_tokens', geminiHost, 'BidiGenerateContent']) assert.equal(text.includes(leak), false, `${leak} in ${text}`);
+    }
+  }
 });
 
 // --- conductor updates ---

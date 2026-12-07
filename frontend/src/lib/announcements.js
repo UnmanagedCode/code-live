@@ -1,8 +1,11 @@
 // Conductor updates in the transcript. An update reaches the page over the SSE
-// stream and, while the live channel is open, over the live socket too; each
-// carries an `id`, so it is shown once whichever arrives first. The backend
-// speaks it; the page only shows it.
-export const SEEN_ANNOUNCE_IDS = 200;
+// stream, over the live socket and in a catch-up; each carries an `id`, and an
+// id is shown only while the transcript does not already hold its entry. So it
+// is shown exactly once in any order, including after a catch-up removed the
+// copy shown before it. The backend speaks it; the page only shows it.
+// SEEN_ANNOUNCE_IDS must exceed the catch-up log's entry bound (MAX_LOG_ENTRIES
+// in src/sessionLog.js), so replaying a catch-up cannot forget an id it shows.
+export const SEEN_ANNOUNCE_IDS = 1000;
 
 function parse(ev) {
   try { return JSON.parse(ev.data); } catch { return undefined; }
@@ -12,31 +15,25 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
 /** @param {ReturnType<typeof import('./transcriptStore.js').createTranscriptStore>} transcript */
 export function createAnnouncementLog(transcript) {
-  const seen = new Set(); // the last SEEN_ANNOUNCE_IDS ids, oldest first
+  /** @type {Map<string, number>} */
+  const shown = new Map(); // id -> its transcript entry id, for the last SEEN_ANNOUNCE_IDS ids, oldest first
 
-  function remember(id) {
-    if (typeof id !== 'string' || seen.has(id)) return;
-    seen.add(id);
-    if (seen.size > SEEN_ANNOUNCE_IDS) seen.delete(seen.values().next().value);
-  }
-
-  function add(a) {
-    transcript.add('conductor', a.text, { title: a.title, ...(a.ask?.kind ? { ask: a.ask.kind } : {}) });
+  function present(id) {
+    const entryId = shown.get(id);
+    return entryId !== undefined && transcript.getEntry(entryId) !== undefined;
   }
 
   return {
-    // A live update: shown unless one with its id already was.
+    // An update from any channel: shown unless the transcript already holds it.
     show(a) {
       if (!isObject(a)) return;
-      if (typeof a.id === 'string' && seen.has(a.id)) return;
-      remember(a.id);
-      add(a);
-    },
-    // An update in a catch-up, which rebuilds its session's section: always shown.
-    replay(a) {
-      if (!isObject(a)) return;
-      remember(a.id);
-      add(a);
+      const id = typeof a.id === 'string' ? a.id : null;
+      if (id !== null && present(id)) return;
+      const entryId = transcript.add('conductor', a.text, { title: a.title, ...(a.ask?.kind ? { ask: a.ask.kind } : {}) });
+      if (id === null) return;
+      shown.delete(id);
+      shown.set(id, entryId);
+      if (shown.size > SEEN_ANNOUNCE_IDS) shown.delete(shown.keys().next().value);
     },
   };
 }

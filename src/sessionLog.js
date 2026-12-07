@@ -1,6 +1,9 @@
 // The catch-up log of one live session: what a device that connects mid-session
-// is shown before the live events. Transcript chunks are coalesced into one
-// bubble per role until closeBubbles(); every other entry is appended as is.
+// is shown before the live events, in the order the page renders them live.
+// Consecutive transcript chunks of one role are coalesced into one bubble; a
+// chunk of the other role, any appended entry or closeBubbles() closes it. A
+// snapshot marks the bubble still open `open: true`, so the page keeps it open
+// for the next live chunk.
 // Bounded by entry count and by JSON size: the oldest entries go first and are
 // counted in `dropped`, so a catch-up frame stays well below the transport's
 // slow-consumer bound.
@@ -11,7 +14,7 @@ const ROLES = new Set(['user', 'model']);
 
 export function createSessionLog({ maxEntries = MAX_LOG_ENTRIES, maxChars = MAX_LOG_CHARS } = {}) {
   const entries = []; // { entry, size }
-  const open = { user: null, model: null }; // the record of each role's open bubble
+  let open = null; // { rec, role } of the bubble still open
   let chars = 0;
   let dropped = 0;
 
@@ -20,27 +23,27 @@ export function createSessionLog({ maxEntries = MAX_LOG_ENTRIES, maxChars = MAX_
       const rec = entries.shift();
       chars -= rec.size;
       dropped++;
-      for (const role of ROLES) if (open[role] === rec) open[role] = null;
+      if (open?.rec === rec) open = null;
     }
   }
 
-  // `role` opens that role's bubble with this entry, before evict() may drop it again.
+  // `role` opens a bubble with this entry, before evict() may drop it again.
   function push(entry, role = null) {
     const rec = { entry, size: JSON.stringify(entry).length };
     entries.push(rec);
     chars += rec.size;
-    if (role) open[role] = rec;
+    open = role ? { rec, role } : null;
     evict();
   }
 
   return {
     append(entry) { push(entry); },
 
-    // Appends `text` to `role`'s open bubble, opening one when there is none.
+    // Appends `text` to the open bubble when it is `role`'s, else opens one.
     chunk(role, text) {
       if (!ROLES.has(role)) return;
-      const rec = open[role];
-      if (rec) {
+      if (open?.role === role) {
+        const { rec } = open;
         rec.entry.text += text;
         // JSON escaping is per character, so the bubble grows by the chunk's escaped length.
         const grow = JSON.stringify(text).length - 2;
@@ -52,10 +55,10 @@ export function createSessionLog({ maxEntries = MAX_LOG_ENTRIES, maxChars = MAX_
       push({ kind: role, text }, role);
     },
 
-    closeBubbles() { open.user = null; open.model = null; },
+    closeBubbles() { open = null; },
 
     snapshot() {
-      return { entries: entries.map(({ entry }) => ({ ...entry })), dropped };
+      return { entries: entries.map((rec) => (rec === open?.rec ? { ...rec.entry, open: true } : { ...rec.entry })), dropped };
     },
   };
 }

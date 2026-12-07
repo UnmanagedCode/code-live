@@ -1,5 +1,6 @@
 // Pins the page's live socket (frontend/src/lib/liveChannel.js): the URL is
-// `api/live` under the page's base, ws or wss by its scheme; text frames reach
+// `api/live` under the page's base, ws or wss by its scheme, and by default the
+// base is the document's; text frames reach
 // the handlers of their `type` only when they are a JSON object with a string
 // type; binary frames reach the audio handlers; send and sendAudio write only
 // while open; a dropped socket re-opens after a delay that doubles up to the cap
@@ -36,6 +37,16 @@ function setup(opts = {}) {
 test('the URL is api/live under the page base, ws for http and wss for https', () => {
   assert.equal(liveUrl('http://127.0.0.1:5000/plugins/code-live/'), 'ws://127.0.0.1:5000/plugins/code-live/api/live');
   assert.equal(liveUrl('https://host.example/plugins/code-live/index.html'), 'wss://host.example/plugins/code-live/api/live');
+});
+
+test("by default the socket opens on api/live under the document's base URI", (t) => {
+  const had = Object.hasOwn(globalThis, 'document');
+  const prev = globalThis.document;
+  globalThis.document = { baseURI: 'https://cc.example/p/plugins/code-live/' };
+  t.after(() => { if (had) globalThis.document = prev; else delete globalThis.document; });
+  const { sockets, FakeWs, timers } = fakeEnv();
+  createLiveChannel({ WebSocketImpl: FakeWs, timers });
+  assert.deepEqual(sockets.map((s) => s.url), ['wss://cc.example/p/plugins/code-live/api/live']);
 });
 
 test('text frames reach the handlers of their type; malformed ones reach none', () => {

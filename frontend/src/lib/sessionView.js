@@ -1,8 +1,10 @@
 // Live-socket frames → the transcript. Each session gets a `New session started
 // · <time>` divider when the page first sees it; a catch-up replaces that
 // session's section (divider and everything after it) with the history the
-// backend kept. Every relayed string reaches the transcript as data, rendered
-// as text.
+// backend kept; its bubbles are closed except one marked `open`, which the next
+// live chunk continues. An update frame ends the bubble whether or not its
+// update is shown again, as it does in the backend's log. Every relayed string
+// reaches the transcript as data, rendered as text.
 
 /** @param {unknown} v */
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -58,12 +60,14 @@ export function createSessionView({ transcript, announcements }) {
         switch (e.kind) {
           case 'user':
           case 'model':
-            if (typeof e.text === 'string') { transcript.appendStream(e.kind === 'user' ? 'you' : 'gemini', e.text); transcript.endTurn(); }
+            if (typeof e.text !== 'string') break;
+            transcript.appendStream(e.kind === 'user' ? 'you' : 'gemini', e.text);
+            if (e.open !== true) transcript.endTurn();
             break;
           case 'tool_call': tool('call', e); break;
           case 'tool_result': tool('result', e); break;
           case 'tool_cancelled': tool('cancelled', e); break;
-          case 'announce': announcements.replay(e.announce); break;
+          case 'announce': transcript.endTurn(); announcements.show(e.announce); break;
           case 'status':
           case 'error': line(e); break;
         }
@@ -84,6 +88,7 @@ export function createSessionView({ transcript, announcements }) {
         case 'log': line(frame.entry); break;
         case 'announce': {
           const { type: _type, ...a } = frame;
+          transcript.endTurn();
           announcements.show(a);
           break;
         }

@@ -52,7 +52,7 @@ Each frame is `id: <boot>-<n>` / `event: <name>` / `data: <json>`. `<boot>` is r
 | event | data | sent |
 |---|---|---|
 | `host` | `{connected:boolean}` | on connect (no id), and when the backend's host `/ws` link opens or closes |
-| `announce` | `{id, sessionId, title, text, turnSeq, isError, ask, truncated?, messageKeys?}` | when an announced conductor finishes a turn (`sessionId` names it). `id` is `a-<boot>-<n>`, unique per update within a backend process; the same update also goes to every [live device](#live-endpoint-apilive) with the same `id`, and the page shows each id once. `text` is at most `MAX_TEXT` chars, or `(turn finished with no text reply)`. `ask` is `{kind:"question", count, truncated?, dropped?}` (AskUserQuestion pending; `text` holds the `--- questions ---` section; `truncated:true` means its lines were shortened to fit `MAX_TEXT` chars, and `dropped:true` that whole trailing lines (options, or questions) are missing and the last line says how many), `{kind:"plan", planPath:string\|null}` (ExitPlanMode pending), or `null`. Separately, `truncated:true` with `messageKeys` (the `messageKey` of each message the text was assembled from, to read each whole) is present whenever the assembled text was cut at `MAX_TEXT` (long prose, a plan pending or auto-approved with `ask:null`, or both) or the turn's start was out of reach, so the text may lack its first messages; `messageKeys` may then be empty and the footer says to read the newest messages. `ask.truncated` is only about a questions section |
+| `announce` | `{id, sessionId, title, text, turnSeq, isError, ask, truncated?, messageKeys?}` | when an announced conductor finishes a turn (`sessionId` names it). `id` is `a-<boot>-<n>`, unique per update within a backend process; the same update also goes to every [live device](#live-endpoint-apilive) with the same `id`, and is kept in the session's catch-up; the page shows an id only while its transcript does not hold that id's entry, so each update appears exactly once whichever copy comes first, even after a catch-up removed the copy shown before it. `text` is at most `MAX_TEXT` chars, or `(turn finished with no text reply)`. `ask` is `{kind:"question", count, truncated?, dropped?}` (AskUserQuestion pending; `text` holds the `--- questions ---` section; `truncated:true` means its lines were shortened to fit `MAX_TEXT` chars, and `dropped:true` that whole trailing lines (options, or questions) are missing and the last line says how many), `{kind:"plan", planPath:string\|null}` (ExitPlanMode pending), or `null`. Separately, `truncated:true` with `messageKeys` (the `messageKey` of each message the text was assembled from, to read each whole) is present whenever the assembled text was cut at `MAX_TEXT` (long prose, a plan pending or auto-approved with `ask:null`, or both) or the turn's start was out of reach, so the text may lack its first messages; `messageKeys` may then be empty and the footer says to read the newest messages. `ask.truncated` is only about a questions section |
 
 - **Replay:** the backend keeps the last 20 id-bearing events.
   - A request with `Last-Event-ID` from this process gets every ring event after it.
@@ -276,7 +276,7 @@ One WebSocket for every device: each code-live page (any tab, any device) and an
 
 | check | refusal |
 |---|---|
-| the request target parses | `400` |
+| the request target is origin-form (starts with a single `/`, so no `//host/…` or `http://host/…`) and parses | `400` |
 | the path is `LIVE_PATH` | `404` (any other path, `/api/voice` included) |
 | `Origin` (`originAllowed`): absent, or an exactly serialized `http(s)` origin whose host:port equals `Host` read under that scheme (the rule of code-conductor's upgrade guard) | `403` |
 | `client` query (optional, a label for log lines): at most one, matching `CLIENT_LABEL_RE` | `400` |
@@ -318,7 +318,7 @@ A frame that does not parse, lacks a field its type needs, or has an unknown `ty
 | `{"type":"tool","phase":"call","id","name","args"}` | every device | a [tool](#tools) call |
 | `{"type":"tool","phase":"result","id","name","result"}` | every device | its [result](#tool-results) |
 | `{"type":"tool","phase":"cancelled","ids":[…]}` | every device | Gemini cancelled those calls |
-| `{"type":"announce","id",…}` | every device | a conductor update, the SSE `announce` payload with the same `id`; sent whether or not a session exists |
+| `{"type":"announce","id",…}` | every device | a conductor update, the SSE `announce` payload with the same `id`; sent whether or not a session exists. It closes the open caption, as its catch-up entry does, whether or not the page shows this copy |
 | `{"type":"log","entry":{"kind":"status"\|"error","text"}}` | every device | a hub status line, kept in the session's history |
 | `{"type":"ended","sessionId","reason"[,"code"][,"detail"]}` | every device | the session ended; `reason` is one of `END_REASONS`. `failed` carries `detail` (the Live client's error text, or the mint error with the key scrubbed) and, for a mint failure, `code` `NO_API_KEY` or `GEMINI_ERROR`. Followed by `state` with `session:null` |
 | `{"type":"error","code","message"[,…]}` | the sender | a refused client frame; see below. Never followed by a close |
@@ -339,7 +339,7 @@ A frame that does not parse, lacks a field its type needs, or has an unknown `ty
 | `RATE_LIMITED` | `start` beyond `MAX_STARTS` per `START_WINDOW_MS` (counted per backend process, whatever the device) | `retryAfterMs` |
 | `BAD_FRAME` | an unparsable or invalid client text frame | |
 
-**Catch-up entries** (`src/sessionLog.js`): `{kind:"user"|"model", text}` (one bubble per role, coalesced until a turn ends or is interrupted), `{kind:"tool_call", id, name, args}`, `{kind:"tool_result", id, name, result}`, `{kind:"tool_cancelled", ids}`, `{kind:"announce", announce}` (the update with its `id`), `{kind:"status"|"error", text}`. The log keeps at most `MAX_LOG_ENTRIES` entries and `MAX_LOG_CHARS` of JSON; the oldest go first, counted in `dropped`.
+**Catch-up entries** (`src/sessionLog.js`), in the order a live viewer renders them: `{kind:"user"|"model", text, open?}` (consecutive chunks of one role coalesced into one bubble; a chunk of the other role, any other entry, `turn_complete` or `interrupted` closes it; the bubble still open is the last entry and carries `open: true`, and the next live chunk of its role continues it), `{kind:"tool_call", id, name, args}`, `{kind:"tool_result", id, name, result}`, `{kind:"tool_cancelled", ids}`, `{kind:"announce", announce}` (the update with its `id`), `{kind:"status"|"error", text}`. The log keeps at most `MAX_LOG_ENTRIES` entries and `MAX_LOG_CHARS` of JSON; the oldest go first, counted in `dropped`.
 
 **Close codes (`CLOSE`):**
 
@@ -367,8 +367,8 @@ A frame that does not parse, lacks a field its type needs, or has an unknown `ty
 
 ### Captions
 
-- **Chunks are increments.** `text` is a non-empty string exactly as Gemini sent it (no trimming: a chunk may start with a space). Append it to the open caption of its `role`.
-- **Two independent captions, one per role.** Never merge chunks across roles. Gemini does not order the user's transcription against the model's output, so `user` chunks can arrive after the reply's `speaking`, audio or `model` chunks.
-- **No chunk is marked final.** A caption is open from its first chunk until the next `turn_complete` or `interrupted`, either of which closes **both** captions; the catch-up log closes them on a Gemini resume too.
+- **Chunks are increments.** `text` is a non-empty string exactly as Gemini sent it (no trimming: a chunk may start with a space). Append it to the open caption when that caption is of the chunk's `role`; otherwise it opens a new caption.
+- **One open caption at a time.** A chunk of the other `role`, a `tool`, `log` or `announce` frame, `turn_complete` or `interrupted` closes it; a `state` frame (a Gemini resume included) does not. Gemini does not order the user's transcription against the model's output, so `user` chunks can arrive after the reply's `speaking`, audio or `model` chunks, and an interleaving splits a caption in two.
+- **No chunk is marked final.** A caption stays open until one of the frames above closes it. The catch-up log follows the same rule, so a device that joins mid-caption gets it as an `open: true` entry and continues it with the next live chunk.
 - **Everything Gemini says aloud is captioned**, the spoken conductor updates (and the drop note) included.
 - **Best effort.** A spoken turn may have no transcript, or one that differs from the audio.

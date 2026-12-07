@@ -3,7 +3,9 @@
 // tool dispatcher (skipping cancelled ones), injects text as realtimeInput, and resumes with
 // the latest handle on goAway or a drop until it gives up. The mic pause gates
 // audio only (one audioStreamEnd, text still flows), survives reconnects on the
-// same handle, and is cleared by every state other than live/reconnecting.
+// same handle, and is cleared by every state other than live/reconnecting. A
+// socket constructor that throws with the URL fails the connect or the resume
+// with a fixed message that carries neither the token nor the Gemini URL.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createLiveSession } from '../src/liveSession.js';
@@ -162,6 +164,32 @@ test('repeated resume failures end in error', async (t) => {
   await waitFor(() => session.state === 'error');
   assert.equal(mints(gemini).length, 6, 'one connect + five resume attempts');
   assert.match(events.at(-1).detail, /resume/);
+});
+
+test('a socket constructor that throws with the URL fails connect and resume with a fixed message', async (t) => {
+  for (const throwFrom of [1, 2]) {
+    let built = 0;
+    class Throwing extends globalThis.WebSocket {
+      constructor(url) {
+        if (++built >= throwFrom) throw new Error(`Unexpected server response at ${url}`);
+        super(url);
+      }
+    }
+    const { gemini, events, session } = await setup(t, {}, { WebSocketImpl: Throwing });
+    if (throwFrom === 1) {
+      await session.connect('gemini-3.8-live');
+      assert.equal(session.state, 'error');
+    } else {
+      await session.connect('gemini-3.8-live');
+      const s0 = await gemini.session(0);
+      s0.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
+      s0.send({ goAway: { timeLeft: '1s' } });
+      await waitFor(() => session.state === 'error');
+      assert.equal(built, 6, 'one connect + five resume attempts');
+    }
+    const detail = events.at(-1).detail;
+    assert.equal(detail, throwFrom === 1 ? 'Could not open the Gemini Live connection.' : 'Could not resume the session: Could not open the Gemini Live connection.');
+  }
 });
 
 // Records every timer delay; resume waits fire at once, the setup timeout never does.

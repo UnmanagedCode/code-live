@@ -209,7 +209,6 @@ export function createLiveHub({
         if (ev.state === 'live' || ev.state === 'reconnecting') {
           s.phase = ev.state;
           s.speaking = false;
-          s.log.closeBubbles();
           broadcastState();
           if (ev.state === 'live') flush(s);
         } else if (ev.state === 'error') {
