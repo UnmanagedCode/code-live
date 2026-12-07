@@ -124,7 +124,7 @@ test('a target with an authority, a backslash, or not starting with a single /, 
   const headers = { host: 'evil.com' };
   const targets = [
     '//evil.com/api/live', 'http://evil.com/api/live', 'https://evil.com/api/live?client=x',
-    '/\\evil.com/api/live', '/\\\\evil.com/api/live', '/\\/evil.com/api/live', '/api/live?client=a\\b',
+    '/\\evil.com/api/live', '/\\\\evil.com/api/live', '/\\/evil.com/api/live', '/api/live?client=a\\b', '/api\\live',
     '/\t/evil.com/api/live', '/\n/evil.com/api/live',
     'api/live', '*', '', undefined,
   ];
