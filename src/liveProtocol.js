@@ -42,18 +42,23 @@ export function originAllowed(headers) {
   return h.host === o.host;
 }
 
+// The base a request target is resolved against; a target that names another host has an authority.
+const TARGET_BASE = 'http://localhost';
+
 // {ok:false, status} for a request refused before the upgrade, else {ok:true, client}.
 // Never throws. `client` is null when absent; a label that fails CLIENT_LABEL_RE, or a
 // repeated `client`, is refused 400 so no unchecked value hides behind a valid one.
 export function parseLiveRequest(req) {
-  // Origin-form only: a target with an authority (`//host/…`, `http://host/…`) is refused whatever its path.
-  if (typeof req.url !== 'string' || !req.url.startsWith('/') || req.url.startsWith('//')) return { ok: false, status: 400 };
+  // Origin-form only: a target with an authority (`//host/…`, `http://host/…`, or `/\host/…` and `/<tab>/host/…`,
+  // which the URL parser reads as `//host/…`) is refused whatever its path, as is any backslash.
+  if (typeof req.url !== 'string' || !req.url.startsWith('/') || req.url.startsWith('//') || req.url.includes('\\')) return { ok: false, status: 400 };
   let url;
   try {
-    url = new URL(req.url, 'http://localhost');
+    url = new URL(req.url, TARGET_BASE);
   } catch {
     return { ok: false, status: 400 };
   }
+  if (url.host !== new URL(TARGET_BASE).host) return { ok: false, status: 400 };
   if (url.pathname !== LIVE_PATH) return { ok: false, status: 404 };
   if (!originAllowed(req.headers)) return { ok: false, status: 403 };
   const labels = url.searchParams.getAll('client');

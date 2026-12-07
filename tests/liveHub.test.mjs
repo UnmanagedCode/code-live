@@ -785,18 +785,28 @@ function render(d) {
   return transcript.getIds().map((id) => transcript.getEntry(id)).map((e) => [e.kind, e.kind === 'divider' ? 'divider' : e.body]);
 }
 
-test('a catch-up renders as the live session did: interleaved speakers, a tool call, an update, and a bubble still open', async (t) => {
+test('a catch-up renders as the live session did: interleaved speakers, a tool call, an update, turn ends, a resume, and a bubble still open', async (t) => {
   const { gemini, app, connect } = await setup(t);
   const a = await connect();
-  const s = await startOn(gemini, a);
+  let s = await startOn(gemini, a);
   const say = (role, text) => s.send({ serverContent: { [role === 'user' ? 'inputTranscription' : 'outputTranscription']: { text } } });
   say('user', 'Hel'); say('user', 'lo'); say('model', 'Hi'); say('user', ' there'); say('model', ' you');
   s.send({ toolCall: { functionCalls: [{ id: 'c1', name: 'list_conductor_sessions', args: {} }] } });
   await s.next((m) => m.toolResponse);
   say('model', 'Two sessions.');
+  await barrier(s, [a]);
   app.deps.hub.announce(announcement(1));
   say('model', 'And an update');
   s.send({ serverContent: { turnComplete: true } });
+  // A turn end closes the bubble: the next model chunk opens another.
+  say('model', 'Next turn');
+  // A Gemini resume does not: the chunk after it continues the same bubble.
+  s.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
+  s.send({ goAway: { timeLeft: '1s' } });
+  await a.json('state', (x) => x.session?.phase === 'reconnecting');
+  s = await gemini.session(1);
+  await waitFor(() => isLiveState(a.lastState()), { what: 'live again after the resume' });
+  say('model', ' goes on');
   say('user', 'Read it');
   say('model', 'It says');
   await barrier(s, [a]);
@@ -809,7 +819,8 @@ test('a catch-up renders as the live session did: interleaved speakers, a tool c
   for (const d of [a, b]) await d.json('transcript', (x) => x.text === 'ok');
   const live = render(a);
   assert.deepEqual(render(b), live);
-  assert.deepEqual(live.filter(([k]) => k === 'gemini').at(-1), ['gemini', ' mid-sentence.'], 'the joiner continued the open bubble');
+  const gemini_ = live.filter(([k]) => k === 'gemini').map(([, body]) => body);
+  assert.deepEqual(gemini_.slice(-5), ['Two sessions.', 'And an update', 'Next turn goes on', 'It says', ' mid-sentence.'], 'split at the update and the turn end, joined across the resume, the open bubble continued');
 });
 
 test('a Live connection that cannot be opened leaks neither the token nor the Gemini URL: a failed connect ends the session, a failed resume attempt is retried', async (t) => {

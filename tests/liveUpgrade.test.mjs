@@ -120,9 +120,15 @@ test('a wrong path is 404, /api/voice included, and a plain GET of /api/live is 
   assert.equal(malformed, 400, 'ws answers a handshake without Sec-WebSocket-Key');
 });
 
-test('a target with an authority, or not starting with a single /, is refused 400 whatever its path', () => {
+test('a target with an authority, a backslash, or not starting with a single /, is refused 400 whatever its path', () => {
   const headers = { host: 'evil.com' };
-  for (const url of ['//evil.com/api/live', 'http://evil.com/api/live', 'https://evil.com/api/live?client=x', 'api/live', '*', '', undefined]) {
+  const targets = [
+    '//evil.com/api/live', 'http://evil.com/api/live', 'https://evil.com/api/live?client=x',
+    '/\\evil.com/api/live', '/\\\\evil.com/api/live', '/\\/evil.com/api/live', '/api/live?client=a\\b',
+    '/\t/evil.com/api/live', '/\n/evil.com/api/live',
+    'api/live', '*', '', undefined,
+  ];
+  for (const url of targets) {
     assert.deepEqual(parseLiveRequest({ url, headers }), { ok: false, status: 400 }, String(url));
   }
   assert.deepEqual(parseLiveRequest({ url: '/api/live', headers }), { ok: true, client: null });

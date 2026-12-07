@@ -276,7 +276,7 @@ One WebSocket for every device: each code-live page (any tab, any device) and an
 
 | check | refusal |
 |---|---|
-| the request target is origin-form (starts with a single `/`, so no `//host/…` or `http://host/…`) and parses | `400` |
+| the request target is origin-form: it starts with a single `/`, holds no backslash, parses, and names no host (so no `//host/…`, `http://host/…`, `/\host/…`, or a `/<tab>/host/…` the URL parser reads as `//host/…`) | `400` |
 | the path is `LIVE_PATH` | `404` (any other path, `/api/voice` included) |
 | `Origin` (`originAllowed`): absent, or an exactly serialized `http(s)` origin whose host:port equals `Host` read under that scheme (the rule of code-conductor's upgrade guard) | `403` |
 | `client` query (optional, a label for log lines): at most one, matching `CLIENT_LABEL_RE` | `400` |
