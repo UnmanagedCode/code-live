@@ -7,7 +7,7 @@ import path from 'node:path';
 import { SERVED_NAME } from '../src/http.js';
 import { startFakeGemini } from './fakes/fakeGemini.mjs';
 import { startApp, req } from './helpers.mjs';
-import { FRONTEND, headAssets, HOST_URLS } from './frontendFiles.mjs';
+import { FRONTEND, headAssets, HOST_URLS, GEMINI_NAMES } from './frontendFiles.mjs';
 
 const DIST = path.join(FRONTEND, 'dist');
 const indexPath = path.join(DIST, 'index.html');
@@ -69,6 +69,13 @@ test('built CSS and JS reference nothing off-limits', () => {
   for (const f of files.filter((x) => x.endsWith('.js'))) {
     assert.equal(/["'`]\/api\//.test(read(f)), false, `${f}: root-relative /api/`);
   }
+});
+
+// Invariant: the built page names no Gemini URL, token field or token route: only the backend talks to Gemini.
+test('the built page has no Gemini URL, token or API path', () => {
+  const scanned = files.filter((f) => /\.(js|html)$/.test(f));
+  assert.ok(scanned.some((f) => f.endsWith('.js')), 'the scan sees the bundle');
+  for (const f of scanned) assert.equal(GEMINI_NAMES.test(read(f)), false, `${f}: ${read(f).match(GEMINI_NAMES)?.[0]}`);
 });
 
 // Invariant: the backend serves the real build: / and every file it references, with type and CSP.

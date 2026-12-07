@@ -6,58 +6,69 @@ User-facing behavior of the Code Live page and its voice tools. Wire shapes are 
 
 | region | contents |
 |---|---|
-| status bar | session state badge (`idle`, `connecting`, `live`, `reconnecting`, `error`), the `Mic paused` badge (shown only while the mic is paused), and the host badge (`Host connected` / `Host disconnected`: the backend's link to code-conductor's `/ws`) |
-| controls | **Model** select (the pinned models from `GET api/models`; a model with a `hint` shows it after the label, e.g. `Gemini 3.8 Live Extended Thinking (tool calls usually fail)`; disabled with `Loading models…` beside it until they arrive, or `Models unavailable` when they failed to load), **Connect** (one button: `Connect`, `Connecting...` with a spinner while connecting, a red `Disconnect` while `live` or `reconnecting`), **Pause mic** / **Resume mic** |
+| status bar | session state badge (`idle`, `starting`, `live`, `reconnecting`, or `error` after a session failed, until the next Start), the role badge while a session exists (`Controlling`, `Viewing`, or `No controller` while the session waits for a takeover), the `Mic paused` badge (shown only while the mic is paused), and the host badge (`Host connected` / `Host disconnected`: the backend's link to code-conductor's `/ws`) |
+| controls | **Model** select (the pinned models from `GET api/models`; a model with a `hint` shows it after the label, e.g. `Gemini 3.8 Live Extended Thinking (tool calls usually fail)`; disabled with `Loading models…` beside it until they arrive, or `Models unavailable` when they failed to load), the **primary button** (`Start` with no session, `Starting…` with a spinner until the session appears, a red `Stop` on the controlling device, `Take over` on any other, `Taking over…` while a takeover is pending; disabled while the live connection is down), **Pause mic** / **Resume mic** (controlling device only), and the takeover confirmation when open. While a session exists the model select shows its model and is disabled |
 | notices | shown only when they apply; see [Notices](#notices) |
-| transcript | You / Gemini transcription bubbles (yours on the right), tool calls and results as JSON, conductor announcements, status and error lines, and a `New session started · <time>` divider at the start of each session (not on a resume). Empty, it shows `Press Connect and start talking.` It scrolls to the newest entry on every change |
+| transcript | You / Gemini transcription bubbles (yours on the right), tool calls and results as JSON, conductor announcements, status and error lines, and a `New session started · <time>` divider at the start of each session (not on a resume). A page that opens mid-session shows that session's history first. Empty, it shows `Press Start and start talking.` It scrolls to the newest entry on every change |
 | Settings (collapsible, closed on load) | **Gemini API key** heading over a password field, **Save** (or Enter in the field), **Clear**, and the status `Key set (••••<last 4>)` or `No key set`. **Voice** select. **Custom instructions** textarea with **Save**. Every control is disabled until the settings have loaded. See [Voice and custom instructions](#voice-and-custom-instructions) |
 
 - **Theme:** inside code-conductor the page follows its light/dark theme live, including a switch made while the page is hidden. Standalone (outside code-conductor) it follows the OS colour scheme. It has no theme control of its own.
-- **Phone width:** the badges wrap, the model select takes the full width, Connect and Pause share a row at 40 px tall, and bubbles take at most 85 % of the width.
-- **Keyboard:** Tab follows reading order: Model, Connect, Pause, the no-key notice's **Open Settings** when shown, the transcript (a scrollable region), the Settings summary, then the key field, Save, Clear, Voice, Custom instructions, Save. Disabled controls are skipped. Every control has a visible label or text, and focus shows a ring.
+- **Phone width:** the badges wrap, the model select takes the full width, the primary button and Pause share a row at 40 px tall, and bubbles take at most 85 % of the width.
+- **Keyboard:** Tab follows reading order: Model, the primary button, Pause, the confirmation's **Take over** and **Cancel** when open, the no-key notice's **Open Settings** when shown, the transcript (a scrollable region), the Settings summary, then the key field, Save, Clear, Voice, Custom instructions, Save. Disabled controls are skipped. Every control has a visible label or text, and focus shows a ring.
 
 ## Notices
 
 | notice | when | text |
 |---|---|---|
-| no key (info) | the settings loaded and no key is stored | `No Gemini API key set. Add one in Settings to connect.` with an **Open Settings** button that opens Settings and focuses the key field. Connect stays enabled |
+| no key (info) | the settings loaded and no key is stored | `No Gemini API key set. Add one in Settings to start a session.` with an **Open Settings** button that opens Settings and focuses the key field. Start stays enabled |
 | backend down (error) | `GET api/models` or the settings load failed | `Can't reach the code-live backend: <message>. Reload the page once it is back.` The transcript also gets its error line |
-| microphone blocked (error) | the browser refused the microphone permission (`NotAllowedError` or `SecurityError`) | `Microphone blocked: allow microphone access for this page, then Disconnect and Connect again.` It clears when a capture starts or on Disconnect. The transcript line `Microphone: <message>` stays |
+| live connection down (error) | the page's live socket dropped; it reconnects by itself with a growing delay | `Can't reach the code-live backend: the live connection dropped. Reconnecting…` It clears once the socket is back |
+| microphone blocked (error) | the browser refused the microphone permission (`NotAllowedError` or `SecurityError`) | `Microphone blocked: allow microphone access for this page, then Stop and Start again.` It clears when a capture starts or when the session ends. The transcript line `Microphone: <message>` stays |
 
-## Connecting
+## Starting and stopping
 
-- **Connect** creates the audio context (it needs a user gesture), mints a token for the selected model, and opens the Gemini Live socket. While connecting, the button reads `Connecting...` and is disabled (`aria-busy`); the attempt ends by itself, because the page's token request (20 s, `No response from the backend within 20 s`) and the Gemini setup (15 s) are each time-bounded; a timeout ends in `error` and the button returns to **Connect**. When the session is `live`, the microphone starts: echo cancellation and noise suppression on, mono, sent as 16 kHz PCM in ~100 ms chunks.
+- **One session for every device.** The backend holds at most one Gemini Live session; every open Code Live page (any tab, any device) and any voice client shows it live.
+- **Start** creates the audio context (it needs a user gesture) and asks the backend to start a session with the selected model. The button reads `Starting…` until the session appears, then `Stop`; the state badge shows `starting` until Gemini is ready, then `live`. The page that pressed Start controls the session. The Gemini setup is time-bounded (15 s): a stalled setup ends the session with `Gemini did not complete setup within 15 s`.
+- When the session is `live`, the controlling page's microphone starts: echo cancellation and noise suppression on, mono, sent as 16 kHz PCM in ~100 ms chunks. It keeps running through a Gemini resume.
 - Each Gemini reply is one transcript bubble. An extended-thinking model reports a turn end with `interactionStatus: IN_PROGRESS` while it keeps working on the same reply (for example around a tool call); that keeps the bubble open. Any other status, or none, closes it.
-- Gemini's audio plays back gaplessly. When Gemini reports it was **interrupted** (you talked over it), queued audio is dropped.
-- If Gemini accepts the socket but doesn't finish the handshake (`setupComplete`) within 15 s, the attempt is abandoned: Connect ends in `error` with `Gemini did not complete setup within 15 s`, and a stalled resume counts as one failed attempt.
-- The same button, reading **Disconnect**, closes the session, stops the microphone and returns to `idle`; while `reconnecting` it abandons the resume. A fresh connect cannot be abandoned.
-- An `error` or a Gemini-side close returns the button to **Connect**. Earlier messages stay in the transcript, and the next session that goes `live` adds a new divider.
-- When Gemini announces a connection end (`goAway`, about every 10 minutes) or the socket drops unexpectedly, the page shows `reconnecting` and resumes the same conversation on a fresh token. Attempts are spaced out (`resumeDelayMs` doubling: 1, 2, 4, 8 s) so a resume that meets a restarting backend still gets through; after `maxResumeFailures` (5) failed attempts in a row, or with no resumption handle yet, it goes to `error`; press **Connect** to start over.
-- Without a stored key, Connect fails with `No Gemini API key is set; add one in Settings`.
-- A fresh connect uses the saved voice and custom instructions (see [Voice and custom instructions](#voice-and-custom-instructions)).
+- Gemini's audio plays gaplessly on the controlling page only. When Gemini reports it was **interrupted** (you talked over it), queued audio is dropped.
+- **Stop** (controlling page only) ends the session at once, on every device: each shows `Session ended.` and returns to **Start**.
+- A session that fails (Gemini closing it without a way to resume, a failed token mint, resume attempts exhausted) ends at once on every device with an error line and the `error` badge; the button returns to **Start**. Earlier messages stay in the transcript, and the next session adds a new divider.
+- When Gemini announces a connection end (`goAway`, about every 10 minutes) or its socket drops unexpectedly, the backend resumes the same conversation on a fresh token and every device shows `reconnecting`, then `live`. Attempts are spaced out (`resumeDelayMs` doubling: 1, 2, 4, 8 s); after `maxResumeFailures` (5) failed attempts in a row, or with no resumption handle yet, the session fails.
+- Without a stored key, a start fails with `No Gemini API key is set; add one in Settings`.
+- **Start while a session runs elsewhere** opens the takeover confirmation instead (see below). Starts are limited to `MAX_STARTS` per `START_WINDOW_MS` (`src/liveHub.js`); beyond that a start is refused with an error line.
+- A session uses the voice and custom instructions saved when it starts (see [Voice and custom instructions](#voice-and-custom-instructions)).
+
+## Devices, control and takeover
+
+- **Controller and viewers.** Exactly one device controls the session: its microphone is the one Gemini hears, it plays Gemini's voice, and it alone can Pause or Stop. Every other device views: it shows the state, the live transcript, tool calls and conductor updates, but plays nothing and opens no microphone. The role badge says which (`Controlling` / `Viewing`).
+- **Taking over** from a viewing page: **Take over**, then a confirmation `A session is running on another device — take over?` with **Take over** and **Cancel**. Confirming moves control to this page (it creates the audio context in that click) without a new Gemini connection: the conversation continues. The previous controller stops listening and speaking at once, shows `Another device took control. You are viewing.`, and every device logs `Control moved to another device.` A paused mic is resumed by a takeover.
+- **The confirmation is pinned to what you saw.** It names the session and its control epoch; if another device took control first, or the session ended, the takeover is refused (`Another device took control first.`) rather than grabbing a different session. Before you confirm, the confirmation follows the session's newest epoch; a different session, or the session ending, closes it.
+- **Grace period.** When the controlling device disconnects unexpectedly (tab closed or reloaded, network drop), the session stays up for `CONTROLLER_GRACE_MS` (`src/liveHub.js`) with no controller: every device shows `No controller`, the log line `The controlling device disconnected. The session ends in <n> s unless a device takes over.`, and **Take over**. Gemini's voice is not played meanwhile, and conductor updates are queued. If no device takes over in time, the session ends with `Session ended: no device took over in time.`
+- **Reclaim.** A controlling page whose live connection blips takes control back by itself when it reconnects, without the confirmation, if no other device has taken over.
+- **Explicit ends are immediate:** Stop, a Gemini failure, or a backend restart (`Session ended: the backend stopped.`) end the session at once, whatever the grace period.
+- **Any device can take over**: control is a convenience, not a security boundary. A device reaches the backend only through code-conductor (and its share login when reached through a Funnel).
 
 ## Voice and custom instructions
 
 - **Voice:** the select lists `Default (model's choice)` followed by the prebuilt Gemini voices (`GET api/voices`), each as `<name> (<style>)`. Choosing one saves it at once; no button.
-  - Status after a save: `Saved: <name>. Applies on the next Connect.` or `Saved: default voice. Applies on the next Connect.`
+  - Status after a save: `Saved: <name>. Applies on the next Start.` or `Saved: default voice. Applies on the next Start.`
   - A failed save restores the previous choice and shows the error.
 - **Custom instructions:** the textarea holds text appended to code-live's built-in instructions. **Save** stores it; the box then shows the stored (trimmed, `\n` line endings) text.
-  - Status: `Saved. Applies on the next Connect.`, or `Cleared. Applies on the next Connect.` when the saved text is empty. Saving empty text clears it.
+  - Status: `Saved. Applies on the next Start.`, or `Cleared. Applies on the next Start.` when the saved text is empty. Saving empty text clears it.
   - A rejected save (too long, or containing control characters) keeps your draft and shows the error.
   - The built-in rules take precedence, and the text never counts as your spoken consent for a tool call.
-- **When it applies:** from the next Connect. The voice select, the textarea and **Save** are disabled while the session is `connecting`, `live` or `reconnecting`, with a hint saying so.
+- **When it applies:** from the next Start. The voice select, the textarea and **Save** are disabled on every device while a session exists, with the hint `Voice and instructions are used from the next Start, and can't be changed while a session runs.`
 - Both are stored in `preferences.json` (see [architecture](architecture.md#on-disk-state)).
 
 ## Pausing the microphone
 
-- **Pause mic** is enabled while the session is `live` or `reconnecting`. It toggles to **Resume mic**, and the `Mic paused` badge shows while paused.
+- **Pause mic** is shown only on the controlling page, enabled while the session is `live` or `reconnecting`. It toggles to **Resume mic**, and every device shows the `Mic paused` badge while paused.
 - A pause stops sending your audio and tells Gemini the audio stream ended. The connection, the conversation and resumption are unaffected.
 - Gemini finishes what it is saying, and conductor announcements are still spoken. You cannot interrupt Gemini by voice while paused.
-- The pause is kept across reconnects (`goAway` or a drop).
-- **Disconnect**, an `error`, or a new **Connect** clears it: every new session starts unpaused.
+- The pause is kept across Gemini resumes. A takeover clears it, and every new session starts unpaused.
 - Pausing mid-sentence may make Gemini answer the part it heard.
 - The browser keeps the microphone open (its recording indicator stays on); audio captured while paused is discarded.
-- A long pause relies on the normal reconnect: if Gemini closes the socket before a resumption handle has arrived, the session goes to `error`.
 
 ## Voice tools
 
@@ -90,12 +101,13 @@ Only conductors code-live has acted on or been asked to watch are announced; eve
 - **Acting on an announced conductor again changes nothing**: its record of announced turns is kept.
 - **How a conductor is removed:** only when it ends. A conductor that is gone from code-conductor's list, no longer a conductor, or whose events the host 404s is dropped from the announced set. There is no tool to stop announcing a live conductor.
 - **The set is stored across backend restarts** in `state.json`. A `state.json` written by a version with a single active target loads as an empty set: nothing is announced until a conductor is acted on again.
-- When an announced conductor finishes a turn, its last text reply appears in the transcript as a **Conductor · `<title>`** entry. While the session is `live` (including while the mic is paused), it is also sent to Gemini as `CONDUCTOR UPDATE from "<title>" (session <id>):` followed by the text. Gemini reads a short reply in full and summarizes a long or code-heavy one, and says which conductor it is from when several are in play. A turn with no text reply is announced as `(turn finished with no text reply)`. Replies are cut at `MAX_TEXT` characters (`src/hostEvents.js`): a cut update is marked, names the message to read, and Gemini reads it whole with `read_conductor_messages` when you want the details (always for a plan, before it asks you to decide).
+- When an announced conductor finishes a turn, its last text reply appears in the transcript as a **Conductor · `<title>`** entry. Every device shows it. While a device controls a `live` session (including while the mic is paused), it is also sent to Gemini as `CONDUCTOR UPDATE from "<title>" (session <id>):` followed by the text. Gemini reads a short reply in full and summarizes a long or code-heavy one, and says which conductor it is from when several are in play. A turn with no text reply is announced as `(turn finished with no text reply)`. Replies are cut at `MAX_TEXT` characters (`src/hostEvents.js`): a cut update is marked, names the message to read, and Gemini reads it whole with `read_conductor_messages` when you want the details (always for a plan, before it asks you to decide).
 - **Conductor-written text cannot pose as a header or footer.** In what Gemini receives, a title is flattened to one line with its quotes turned into `'`, a plan path and the session id stay on one line, and a reply line that reads as `CONDUCTOR UPDATE` or `AWAITING ` is prefixed with `> `. That test ignores invisible characters (zero-width spaces, BOM) and combining marks (so `CONDÚCTOR` is caught), treats any Unicode space as a space, ignores case, and matches `AWAITING` as a word (`AWAITING:` and a bare `AWAITING` count; `AWAITINGLY` does not). Line breaks include vertical tab, form feed, the FS, GS and RS control characters, NEL and the Unicode line and paragraph separators. Look-alike letters (for example Cyrillic ones) and markers decorated with markdown are not caught: that is accepted residual risk, since approval is not a security boundary. The system prompt says the session to act on is only the one in the update's header line and its footer, never a session id inside the reply text. The transcript shows the text as is.
 - **A reply is announced when its conductor settles.** A conductor that is waiting on a worker, a background job or its subagents is announced once that work is done; if it has started another turn before code-live sees it settled, only its newest turn is announced, whatever kept it busy. The same holds when a counted turn is followed by a stop-interrupted or nudge-chain turn before code-live looks: only the later turn's reply is announced.
 - **Several conductors finishing together** are announced one after another, each as its own update with its own session id. None is dropped or merged.
 - An announcement that ends on a question or plan has `· question` or `· plan` after the title in its transcript label, and a final line for Gemini (`AWAITING ANSWER` or `AWAITING PLAN APPROVAL`, naming the tool to call and the session id) that is not shown in the transcript.
-- An announcement arriving while the session is not live stays in the transcript only; it is not spoken later.
+- An announcement arriving while a session exists but no device controls it, or Gemini is reconnecting, is spoken once a device controls a `live` session again: the `MAX_QUEUED_ANNOUNCEMENTS` newest (`src/liveHub.js`), in order, preceded by a spoken note when older ones were dropped. With no session it is shown only, never spoken later.
+- An update reaches a page over its event stream, its live connection and a mid-session catch-up; the page shows it exactly once, whatever order they arrive in.
 
 ## Answering and approving by voice
 
@@ -115,24 +127,19 @@ When an announced conductor ends a turn on a question or a plan, the announcemen
 
 The manifest sets `frontend.keepAlive`, so code-conductor keeps the Code Live page loaded in its own frame while you are in another view. Coming back shows the same page, with no reload.
 
-- **A live call keeps running** while you are elsewhere in code-conductor: the microphone stays open, Gemini keeps listening, and conductor announcements are still spoken.
-- **Gemini can act on what the open microphone hears** (send prompts; an approval still needs a spoken yes, which can be overheard) while no Code Live UI is on screen. The code-conductor switcher shows `Code Live (running)` and the browser shows its recording indicator. Use **Pause mic** or **Disconnect** before leaving if that is not wanted.
-- **A call that ends while the page is hidden** (resume attempts exhausted, Gemini closing the socket) goes to `error` and stops the microphone. The `error` badge and a transcript line are there when you return.
-- **What ends the page:** Stop or Disable of the plugin, a Restart or Update from Settings → Plugins, a version switch, or reloading the browser tab. The call ends with it.
-- **A call survives a backend restart that completes within the resume window** (the spaced resume attempts described under Connecting). The Gemini socket does not go through the backend, so a restart alone doesn't touch it; only a `goAway` or socket drop needs the backend, for a fresh token. If one lands while the backend is down longer than that window, the call ends in `error`. The page's event stream reconnects by itself (retrying with a growing delay while the host answers 502/503), announcements made while the backend was down are replayed, and a tool call made in that window returns `CLIENT_ERROR` to Gemini. A Gemini resume in that window waits and retries (see Connecting).
+- **A session keeps running** while you are elsewhere in code-conductor: the controlling page's microphone stays open, Gemini keeps listening, and conductor announcements are still spoken.
+- **Gemini can act on what the open microphone hears** (send prompts; an approval still needs a spoken yes, which can be overheard) while no Code Live UI is on screen. The code-conductor switcher shows `Code Live (running)` and the browser shows its recording indicator. Use **Pause mic** or **Stop** before leaving if that is not wanted.
+- **Closing or reloading the controlling tab** does not end the session: it loses its controller and waits for the grace period (see [Devices, control and takeover](#devices-control-and-takeover)). A reloaded page shows the session and its history and offers **Take over**.
+- **A session that ends while the page is hidden** (Stop on another device, a Gemini failure) stops the microphone; the `error` badge or the end line is there when you return.
+- **A backend restart ends the session** (it lives in the backend's memory): every device shows `Session ended: the backend stopped.`, its live connection reconnects with the `live connection dropped` notice meanwhile, and a new session needs a Start. The event stream reconnects too (retrying with a growing delay while the host answers 502/503), and announcements made while the backend was down are replayed.
+- **What ends the page:** Stop or Disable of the plugin, a Restart or Update from Settings → Plugins, a version switch. Each restarts the backend, so the session ends with it.
 
 ## Voice clients
 
-Any thin audio client (a Wear OS watch first; later a phone, a Pi or a CLI) can start a full voice session through the backend's [voice endpoint](protocol.md#voice-endpoint-apivoice). The backend holds the Gemini session; the client only sends microphone audio and plays what comes back.
+Any thin audio client (a Wear OS watch, a phone, a Pi, a CLI) is one more device on the [live endpoint](protocol.md#live-endpoint-apilive), sharing the one session with the pages.
 
-- **Same as the page:** the model catalog (default: the first pinned model; the client may name another), the voice and custom instructions from Settings, the tools, the system prompt, tool calls, and spoken conductor announcements.
-- **Live captions of both speakers.** The client receives `transcript` frames for what the user said and what Gemini said, as increments to append (see [Captions](protocol.md#captions)). They are live only: never stored, never replayed after a resume.
-- **One client at a time, whatever its kind.** A new connection replaces the old one.
+- **Same session as the pages:** the client can start a session (with any pinned model), take over the one running (from a page or another client), view it, pause the mic and stop it, under the same rules; pages see what it says and hears in their transcript, and it sees theirs.
+- **Live captions of both speakers.** Every device receives `transcript` frames for what the user said and what Gemini said, as increments to append (see [Captions](protocol.md#captions)); a client that connects mid-session first gets the session's history.
 - **A `client` label names the client in the backend's logs** (for example `watch`); it has no other effect and carries no authority.
-- **No typed input.** A text frame from the client closes the connection with `1003` (`TEXT_NOT_SUPPORTED`).
-- **Limits:** audio faster than real time is dropped, a Gemini connection that stops accepting audio detaches the client (it can resume), and more than 10 connection attempts a minute are refused.
-- **A dropped connection resumes within 2 minutes.** The client reconnects with its resume token and the session is reopened with the stored resumption handle (`ready.resumed` reports it). After 2 minutes, or after the user hangs up, the next connection starts a new conversation.
-- **Updates made while the client was away are spoken after it reconnects:** the 10 newest, in order, preceded by a spoken note when older ones were dropped.
-- **Page and client together:** both speak every announcement, and the client's conversation does not appear in the page's transcript.
-- **Echo:** the server does no echo handling. On a built-in speaker the client mutes its microphone while Gemini speaks and interrupting is a local action (a tap); with earbuds the microphone stays open and speaking interrupts Gemini. Wire details: [protocol](protocol.md#voice-endpoint-apivoice).
-
+- **No typed input.** Client frames are control frames (`start`, `takeover`, `stop`, `mic`); nothing a device sends reaches Gemini as text.
+- **Limits:** audio faster than real time is dropped, and a Gemini connection that stops accepting audio drops the controlling client (the grace period applies; it can take back).

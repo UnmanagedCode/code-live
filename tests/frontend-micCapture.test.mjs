@@ -1,6 +1,6 @@
 // Pins the mic capture lifecycle at unit level: a start acquires the stream,
 // loads the worklet by its relative URL and builds one pcm-capture node; frames
-// go out as 100 ms chunks of 16 kHz PCM16, and a pause discards frames and the
+// go out to the sink as 100 ms Int16Array chunks of 16 kHz PCM16, and a pause discards frames and the
 // partial chunk. A stop releases whatever a start has acquired so far, at once,
 // however the start's steps are still pending; an abandoned start builds
 // nothing; a failure releases the stream and clears the claim, unless a newer
@@ -10,7 +10,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createMicCapture } from '../frontend/src/lib/micCapture.js';
-import { base64ToPcm16 } from '../frontend/src/lib/audio.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -45,10 +44,10 @@ function setup({ gum, loadModule = async () => {}, sampleRate = 16000 } = {}) {
     connect() {}
     disconnect() { this.disconnected = true; }
   }
-  const session = { micPaused: false, sendAudio: (d) => sent.push([...base64ToPcm16(d)]) };
+  const session = { micPaused: false, sendAudio: (pcm) => { assert.ok(pcm instanceof Int16Array, 'the sink gets PCM16 samples'); sent.push([...pcm]); } };
   const mic = createMicCapture({
     getContext: () => ctx,
-    session,
+    sink: session,
     mediaDevices: { getUserMedia: (c) => { constraints.push(c); return gum ? gum(fakeStream) : Promise.resolve(fakeStream()); } },
     AudioWorkletNodeImpl: Node,
     onError: (e) => errors.push(e),

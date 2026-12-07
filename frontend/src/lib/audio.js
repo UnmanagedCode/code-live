@@ -31,31 +31,6 @@ export function pcm16ToFloat(input) {
   return out;
 }
 
-export function bytesToBase64(bytes) {
-  let bin = '';
-  const CHUNK = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK) bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-  return btoa(bin);
-}
-
-export function base64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-// Int16Array views are platform-endian; Gemini's PCM is little-endian, which
-// every browser platform is.
-export function pcm16ToBase64(pcm) {
-  return bytesToBase64(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
-}
-
-export function base64ToPcm16(b64) {
-  const bytes = base64ToBytes(b64);
-  return new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
-}
-
 // Collects Float32Array frames and calls onChunk with one concatenated array
 // once at least `size` samples are held. clear() drops a partly filled chunk.
 export function createChunker(size, onChunk) {

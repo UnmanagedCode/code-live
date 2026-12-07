@@ -1,5 +1,5 @@
 // Browser fakes for createAppController in component tests: a routed fetch
-// (no network), and inert EventSource / audio / microphone stubs. A test that
+// (no network), and inert EventSource / live socket / audio / microphone stubs. A test that
 // needs a live session uses App.integration.test.tsx instead.
 type Reply = { status: number; body: unknown };
 type Route = (body: any) => Reply | Promise<Reply>;
@@ -23,5 +23,10 @@ export function fakeEnv({ keySet = true, routes = {} }: { keySet?: boolean; rout
     return { ok: status < 300, status, json: async () => body };
   }) as unknown as typeof fetch;
   class EventSourceImpl { addEventListener() {} close() {} }
-  return { fetchImpl, EventSourceImpl, WebSocketImpl: class {}, AudioContextImpl: class {}, AudioWorkletNodeImpl: class {}, mediaDevices: {} };
+  // A live socket that opens and then stays quiet: no session, nothing sent back.
+  class WebSocketImpl {
+    addEventListener(type: string, fn: () => void) { if (type === 'open') queueMicrotask(fn); }
+    send() {}
+  }
+  return { fetchImpl, EventSourceImpl, WebSocketImpl, liveUrl: 'ws://localhost/api/live', AudioContextImpl: class {}, AudioWorkletNodeImpl: class {}, mediaDevices: {} };
 }

@@ -1,8 +1,9 @@
-// Gemini Live session client (DOM-free). Connects with an ephemeral token
-// minted by the backend, turns server messages into events, runs tool calls
-// through the backend, and reconnects on goAway or an unexpected close using
-// the latest resumption handle. The mic pause is a flag beside the state: it
-// survives live <-> reconnecting and is cleared by any other state.
+// The backend's Gemini Live client, run by the live hub (src/liveHub.js).
+// Connects with an ephemeral token from `api.mintToken`, turns server messages
+// into events, runs tool calls through `api.callTool`, and reconnects on goAway
+// or an unexpected close using the latest resumption handle. The mic pause is a
+// flag beside the state: it survives live <-> reconnecting and is cleared by any
+// other state.
 const MIME_IN = 'audio/pcm;rate=16000';
 
 function decode(data) {
@@ -58,7 +59,12 @@ export function createLiveSession({
     const tok = await api.mintToken(model, resumeHandle);
     if (gen !== generation) throw new Error('superseded');
     return new Promise((resolve, reject) => {
-      const sock = new WebSocketImpl(tok.wsUrl + '?access_token=' + encodeURIComponent(tok.token));
+      let sock;
+      // A constructor error may quote the URL, and with it the token: none of it is surfaced.
+      try { sock = new WebSocketImpl(tok.wsUrl + '?access_token=' + encodeURIComponent(tok.token)); } catch {
+        reject(new Error('Could not open the Gemini Live connection.'));
+        return;
+      }
       sock.binaryType = 'arraybuffer';
       pending = sock;
       let ready = false;
@@ -111,7 +117,7 @@ export function createLiveSession({
     let lastError = null;
     for (let failures = 0; failures < maxResumeFailures; failures++) {
       if (failures > 0) {
-        // The backend may be restarting (the host answers 503 meanwhile): back off between attempts.
+        // A failed mint or connect may be transient: back off between attempts.
         await new Promise((resolve) => timers.setTimeout(resolve, resumeDelayMs * 2 ** (failures - 1)));
         if (gen !== generation) return;
       }
@@ -171,7 +177,7 @@ export function createLiveSession({
     // The latest resumption handle; null before one arrives and after disconnect().
     get resumeHandle() { return handle; },
 
-    // `resumeHandle` continues an earlier conversation; the page connects without one.
+    // `resumeHandle` continues an earlier conversation; a new session connects without one.
     async connect(modelId, resumeHandle = null) {
       if (state !== 'idle' && state !== 'error') return;
       const gen = ++generation;

@@ -1,6 +1,6 @@
 // The conversation transcript as data: entries the Transcript component
 // renders as text. Same surface as the session view and announcements expect:
-// add, appendStream, endTurn, divider.
+// add, appendStream, endTurn, divider, removeFrom.
 //
 // Every event costs O(1): entries are appended in place, a streamed chunk
 // replaces only its own entry object (every other entry keeps its identity),
@@ -114,6 +114,17 @@ export function createTranscriptStore() {
     divider(text) {
       stream = null;
       return push({ id: nextId++, kind: 'divider', text: String(text) });
+    },
+
+    // Drops entry `id` and every later one (a session's section, replaced by its catch-up). Unknown ids drop nothing.
+    /** @param {number} id */
+    removeFrom(id) {
+      const at = position.get(id);
+      if (at === undefined) return;
+      for (const e of entries.splice(at)) position.delete(e.id);
+      stream = null;
+      idsCopy = null;
+      call(listListeners);
     },
   };
 }

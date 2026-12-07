@@ -1,19 +1,23 @@
 // Pins keyboard access to the page: Tab walks the controls in reading order
-// (Model, Connect, Pause, the transcript, Settings, then the pane's controls),
-// skipping only what the session state disables, with the no-key notice's
-// button between the session controls and the transcript; and every control
-// has an accessible name.
+// (Model, the primary button, Pause, the takeover confirmation's buttons, the
+// transcript, Settings, then the pane's controls), skipping only what the
+// session and role disable or hide, with the no-key notice's button between
+// the session controls and the transcript; and every control, and the takeover
+// confirmation, has an accessible name.
 import { describe, expect, it } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '@/App';
+import { TAKEOVER_QUESTION } from '@/components/SessionControls';
 import { createAppController } from '@/lib/controller.js';
 import { fakeEnv } from '@/test/fakeEnv';
+import { testSession as session } from '@/test/fakeController';
 
 async function renderApp(opts?: Parameters<typeof fakeEnv>[0]) {
   const controller = createAppController(fakeEnv(opts));
   render(<App controller={controller} />);
   await waitFor(() => expect((document.getElementById('model') as HTMLSelectElement).disabled).toBe(false));
+  await waitFor(() => expect((document.getElementById('primary') as HTMLButtonElement).disabled).toBe(false));
   await waitFor(() => expect((document.getElementById('settings-voice') as HTMLSelectElement).disabled).toBe(false));
   return controller;
 }
@@ -34,38 +38,51 @@ async function tabOrder(count: number) {
 const openSettings = () => act(() => { document.querySelector('summary')!.click(); });
 
 describe('keyboard access', () => {
-  it('idle: model, connect, transcript, settings, then the key, voice and instructions controls', async () => {
+  it('no session: model, Start, transcript, settings, then the key, voice and instructions controls', async () => {
     await renderApp();
     openSettings();
     expect(await tabOrder(10)).toEqual([
-      'select:model', 'button:connect', 'main:transcript', 'summary:Settings',
+      'select:model', 'button:primary', 'main:transcript', 'summary:Settings',
       'input:settings-key', 'button:Save', 'button:Clear', 'select:settings-voice', 'textarea:settings-prompt', 'button:settings-prompt-save',
     ]);
   });
 
-  it('live: Pause joins after Connect, and the locked voice and instructions drop out', async () => {
+  it('controller: Stop and Pause; the locked model, voice and instructions drop out', async () => {
     const controller = await renderApp();
-    act(() => controller.store.set({ state: 'live' }));
+    act(() => controller.store.set({ session: session(), role: 'controller' }));
     openSettings();
-    expect(await tabOrder(8)).toEqual([
-      'select:model', 'button:connect', 'button:pause', 'main:transcript', 'summary:Settings',
+    expect(await tabOrder(7)).toEqual([
+      'button:primary', 'button:pause', 'main:transcript', 'summary:Settings',
       'input:settings-key', 'button:Save', 'button:Clear',
     ]);
     await userEvent.setup().tab();
     expect(document.activeElement, 'nothing focusable follows Clear').toBe(document.body);
   });
 
-  it("with no key, the notice's Open Settings button comes between the session controls and the transcript", async () => {
-    await renderApp({ keySet: false });
-    expect(await tabOrder(4)).toEqual(['select:model', 'button:connect', 'button:Open Settings', 'main:transcript']);
+  it("viewer: Take over, then the confirmation's Take over and Cancel before the transcript", async () => {
+    const controller = await renderApp();
+    act(() => controller.store.set({ session: session(), role: 'viewer' }));
+    expect(await tabOrder(2)).toEqual(['button:primary', 'main:transcript']);
+    act(() => controller.store.set({ confirm: { sessionId: 's1', epoch: 1 } }));
+    expect(await tabOrder(4)).toEqual(['button:primary', 'button:takeover-yes', 'button:takeover-cancel', 'main:transcript']);
   });
 
-  it('every control has an accessible name', async () => {
-    await renderApp();
+  it("with no key, the notice's Open Settings button comes between the session controls and the transcript", async () => {
+    await renderApp({ keySet: false });
+    expect(await tabOrder(4)).toEqual(['select:model', 'button:primary', 'button:Open Settings', 'main:transcript']);
+  });
+
+  it('every control has an accessible name, and the takeover confirmation is named by its question', async () => {
+    const controller = await renderApp();
     openSettings();
     expect(screen.getByRole('combobox', { name: 'Model' }).id).toBe('model');
-    expect(screen.getByRole('button', { name: 'Connect' }).id).toBe('connect');
+    expect(screen.getByRole('button', { name: 'Start' }).id).toBe('primary');
+    act(() => controller.store.set({ session: session(), role: 'controller' }));
+    expect(screen.getByRole('button', { name: 'Stop' }).id).toBe('primary');
     expect(screen.getByRole('button', { name: 'Pause mic' }).id).toBe('pause');
+    act(() => controller.store.set({ role: 'viewer', confirm: { sessionId: 's1', epoch: 1 } }));
+    expect(screen.getByRole('alertdialog', { name: TAKEOVER_QUESTION }).id).toBe('takeover-confirm');
+    expect(screen.getByRole('button', { name: 'Cancel' }).id).toBe('takeover-cancel');
     expect(screen.getByRole('main', { name: 'Transcript' }).id).toBe('transcript');
     expect(screen.getByLabelText('Gemini API key', { selector: 'input' }).id).toBe('settings-key');
     expect(screen.getByRole('combobox', { name: 'Voice' }).id).toBe('settings-voice');

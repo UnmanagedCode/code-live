@@ -41,7 +41,7 @@ export function Transcript({ transcript }: { transcript: TranscriptStore }) {
         {ids.length === 0 && (
           <div className="flex flex-col items-center gap-2 py-12 text-sm text-muted-foreground">
             <MicIcon className="size-6" aria-hidden />
-            Press Connect and start talking.
+            Press Start and start talking.
           </div>
         )}
         {ids.map((id) => <Bubble key={id} transcript={transcript} id={id} onChange={toEnd} />)}

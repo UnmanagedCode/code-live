@@ -4,8 +4,6 @@
 import { MODELS } from './models.js';
 import { VOICES } from './voices.js';
 import { CUSTOM_PROMPT_MAX } from './prefsStore.js';
-import { callTool } from './tools.js';
-import { HttpError } from './http.js';
 
 export const ROUTES = [
   { method: 'GET', path: '/api/health', handler: () => ({ body: { ok: true } }) },
@@ -44,20 +42,6 @@ export const ROUTES = [
   },
 
   { method: 'GET', path: '/api/models', handler: () => ({ body: { models: MODELS.map(({ id, label, hint }) => ({ id, label, ...(hint ? { hint } : {}) })) } }) },
-
-  {
-    method: 'POST', path: '/api/token', json: true,
-    handler: async ({ body, deps }) => ({ body: await deps.gemini.mintToken({ modelId: body.model, resumeHandle: body.resumeHandle }) }),
-  },
-
-  {
-    // Tool failures are data for Gemini, so they come back as 200 {ok:false}.
-    method: 'POST', path: '/api/tools/call', json: true,
-    handler: async ({ body, deps }) => {
-      if (typeof body.name !== 'string') throw new HttpError(400, 'INVALID_ARGS', 'name must be a string');
-      return { body: await callTool(body.name, body.args, deps.service) };
-    },
-  },
 
   {
     method: 'GET', path: '/api/events',

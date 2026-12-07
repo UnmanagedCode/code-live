@@ -6,6 +6,7 @@
 // identity), tells only that entry's subscribers and leaves the id list alone
 // on a chunk, and costs the same however long the transcript is. A listener
 // that re-enters the store during a notification extends the same bubble.
+// removeFrom drops an entry and every later one, and ends the stream.
 // Rendering them as text is pinned by Transcript.test.tsx.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -91,6 +92,29 @@ test('divider keeps its text and ends the streamed bubble', () => {
   assert.deepEqual(gemini.map((e) => e.body), ['a', 'b']);
   const at = (id) => entries.findIndex((e) => e.id === id);
   assert.ok(at(gemini[0].id) < at(d) && at(d) < at(gemini[1].id));
+});
+
+test('removeFrom drops that entry and every later one, ends the stream and publishes a new id list', () => {
+  const tr = createTranscriptStore();
+  tr.add('status', 'keep');
+  const d = tr.divider('section');
+  tr.add('status', 'gone');
+  tr.appendStream('gemini', 'streaming');
+  let lists = 0;
+  tr.subscribeIds(() => { lists++; });
+  const before = tr.getIds();
+  tr.removeFrom(d);
+  assert.notEqual(tr.getIds(), before);
+  assert.equal(lists, 1);
+  assert.deepEqual(entriesOf(tr).map((e) => e.body), ['keep']);
+  assert.equal(tr.getEntry(d), undefined);
+  tr.appendStream('gemini', 'new');
+  assert.deepEqual(entriesOf(tr).map((e) => e.body), ['keep', 'new'], 'the removed bubble is not extended');
+  const kept = tr.getIds();
+  tr.removeFrom(d);
+  tr.removeFrom('nope');
+  assert.equal(tr.getIds(), kept, 'an unknown id changes nothing');
+  assert.equal(lists, 2);
 });
 
 test('every change notifies its subscribers with a new value; ids stay unique', () => {

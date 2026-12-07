@@ -5,14 +5,14 @@ Interface contracts of the code-live backend, and the code-conductor and Gemini 
 ## Common rules
 
 - **Headers on every response**, including static files, 404s, the 503, 500s and SSE (`securityHeaders` in `src/http.js`):
-  - `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self' <Gemini Live origin>; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`. The Gemini Live origin is `wss://generativelanguage.googleapis.com` in production, derived from `CODE_LIVE_GEMINI_BASE`.
+  - `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`.
 
     | directive | what it lets through |
     |---|---|
     | `script-src 'self'` | the bundle, `theme-init.js`, the host bridge `../../pluginBridge.js`, and the `mic-worklet.js` AudioWorklet (`audioWorklet.addModule` is governed by `script-src`, not `worker-src`) |
     | `style-src 'self'` | the built CSS and the host sheet `../../pluginTheme.css`. No `'unsafe-inline'`: nothing on the page injects a `<style>` element or a style attribute |
     | `font-src 'self'` | the host's Geist fonts (`/pluginTheme/fonts/…`, same origin) |
-    | `connect-src 'self' <Gemini Live origin>` | `api/*` fetches, the `api/events` SSE, and the page's direct Gemini Live WebSocket |
+    | `connect-src 'self'` | `api/*` fetches, the `api/events` SSE and the `api/live` WebSocket. The page never reaches Gemini: only the backend does |
     | (none for images or media) | the page loads no image (icons are inline SVG elements); playback is Web Audio, which needs no `media-src`; the microphone is a permission, not a CSP fetch |
   - `X-Content-Type-Options: nosniff`
   - `Referrer-Policy: no-referrer`
@@ -25,7 +25,7 @@ Interface contracts of the code-live backend, and the code-conductor and Gemini 
 - **Malformed request target:** a request target that does not parse as a path (e.g. `//`, which the host's proxy forwards for `/plugins/code-live//`) gets `400 {"error":"malformed request target","code":"BAD_REQUEST"}`, with the headers above.
 - **Static files:** the built UI in `frontend/dist`. A file at the dist root or in `assets/` (one level) whose name matches `SERVED_NAME` in `src/http.js` (letters, digits, `_` and `-`, then `.html`, `.js` or `.css`; so no `.map` file) is served at `/<name>` or `/assets/<name>`; `/` serves `index.html`. The list is read once at startup, so no request path touches the filesystem. Anything else is `404 {"error":"not found","code":"NOT_FOUND"}`: there is no SPA fallback, so the host URLs `/pluginBridge.js` and `/pluginTheme.css` 404 standalone.
 - **UI not built:** while `frontend/dist/index.html` is missing (at startup), `GET`/`HEAD` `/` and `/index.html` answer `503 text/plain; charset=utf-8` `UI not built — run npm install`; nothing else of the dist is served, and the API and `/api/health` stay up.
-- **The page's URLs:** every request to the backend is relative (`api/…`, assets), because the page lives under `/plugins/code-live/` in code-conductor. The host links are `../../pluginBridge.js` and `../../pluginTheme.css`: the page is served only at `/plugins/code-live/`, so they reach the host root under whatever prefix cc is served at. The one absolute URL is the Gemini Live WebSocket the page opens directly (`wsUrl` from the token), whose origin is in `connect-src`.
+- **The page's URLs:** every request to the backend is relative (`api/…`, assets), because the page lives under `/plugins/code-live/` in code-conductor. The host links are `../../pluginBridge.js` and `../../pluginTheme.css`: the page is served only at `/plugins/code-live/`, so they reach the host root under whatever prefix cc is served at. The live socket is `api/live` resolved against the page's base URL, with `ws:` or `wss:` for the page's scheme (`liveUrl` in `frontend/src/lib/liveChannel.js`).
 - The API key is never returned by any route.
 
 ## Routes
@@ -42,19 +42,8 @@ The route table is `ROUTES` in `src/routes.js`.
 | PUT | `/api/settings/api-key` | `{apiKey:string}` | `{apiKey:{set,tail}}`. `400 INVALID_KEY` unless it is 20–512 printable non-space ASCII characters after trimming (the message never echoes the value) |
 | DELETE | `/api/settings/api-key` | none | `{apiKey:{set:false, tail:null}}` |
 | GET | `/api/models` | none | `{models:[{id, label, hint?}]}`; `hint` is present only for models that have one in `MODELS` |
-| POST | `/api/token` | `{model:string, resumeHandle?:string}` | `{token, wsUrl, model, expireTime}`; see [Token minting](#token-minting) |
-| POST | `/api/tools/call` | `{name:string, args?:object}` | always `200` with the [tool result](#tool-results); `400 INVALID_ARGS` only when `name` is not a string |
 | GET | `/api/events` | none | SSE stream; see below |
-
-### `POST /api/token` errors
-
-| status | code | when |
-|---|---|---|
-| 400 | `UNKNOWN_MODEL` | `model` is not a pinned model id |
-| 400 | `INVALID_ARGS` | `resumeHandle` fails `/^[A-Za-z0-9_-]{1,256}$/` |
-| 409 | `NO_API_KEY` | no key stored |
-| 502 | `GEMINI_ERROR` | the mint failed; the message is `Gemini token mint failed (<status>): <upstream error.message>`. Any run of 8+ characters copied from the key is replaced with `[redacted]`. Upstream headers and body are never forwarded |
-| 500 | `STORE_CORRUPT` | `secrets.json` is unreadable JSON or lacks `geminiApiKey`, or `preferences.json` is malformed (see [architecture](architecture.md#on-disk-state)) |
+| GET (upgrade) | `/api/live` | WebSocket | the live session; see [Live endpoint](#live-endpoint-apilive) |
 
 ## SSE: `GET /api/events`
 
@@ -63,7 +52,7 @@ Each frame is `id: <boot>-<n>` / `event: <name>` / `data: <json>`. `<boot>` is r
 | event | data | sent |
 |---|---|---|
 | `host` | `{connected:boolean}` | on connect (no id), and when the backend's host `/ws` link opens or closes |
-| `announce` | `{sessionId, title, text, turnSeq, isError, ask, truncated?, messageKeys?}` | when an announced conductor finishes a turn (`sessionId` names it). `text` is at most `MAX_TEXT` chars, or `(turn finished with no text reply)`. `ask` is `{kind:"question", count, truncated?, dropped?}` (AskUserQuestion pending; `text` holds the `--- questions ---` section; `truncated:true` means its lines were shortened to fit `MAX_TEXT` chars, and `dropped:true` that whole trailing lines (options, or questions) are missing and the last line says how many), `{kind:"plan", planPath:string\|null}` (ExitPlanMode pending), or `null`. Separately, `truncated:true` with `messageKeys` (the `messageKey` of each message the text was assembled from, to read each whole) is present whenever the assembled text was cut at `MAX_TEXT` (long prose, a plan pending or auto-approved with `ask:null`, or both) or the turn's start was out of reach, so the text may lack its first messages; `messageKeys` may then be empty and the footer says to read the newest messages. `ask.truncated` is only about a questions section |
+| `announce` | `{id, sessionId, title, text, turnSeq, isError, ask, truncated?, messageKeys?}` | when an announced conductor finishes a turn (`sessionId` names it). `id` is `a-<boot>-<n>`, unique per update within a backend process; the same update also goes to every [live device](#live-endpoint-apilive) with the same `id`, and is kept in the session's catch-up; the page shows an id only while its transcript does not hold that id's entry, so each update appears exactly once whichever copy comes first, even after a catch-up removed the copy shown before it. `text` is at most `MAX_TEXT` chars, or `(turn finished with no text reply)`. `ask` is `{kind:"question", count, truncated?, dropped?}` (AskUserQuestion pending; `text` holds the `--- questions ---` section; `truncated:true` means its lines were shortened to fit `MAX_TEXT` chars, and `dropped:true` that whole trailing lines (options, or questions) are missing and the last line says how many), `{kind:"plan", planPath:string\|null}` (ExitPlanMode pending), or `null`. Separately, `truncated:true` with `messageKeys` (the `messageKey` of each message the text was assembled from, to read each whole) is present whenever the assembled text was cut at `MAX_TEXT` (long prose, a plan pending or auto-approved with `ask:null`, or both) or the turn's start was out of reach, so the text may lack its first messages; `messageKeys` may then be empty and the footer says to read the newest messages. `ask.truncated` is only about a questions section |
 
 - **Replay:** the backend keeps the last 20 id-bearing events.
   - A request with `Last-Event-ID` from this process gets every ring event after it.
@@ -236,16 +225,29 @@ The reply is `{result:{content:[{type:"text",text}…], isError?}}` or `{error:{
 - The voice and custom instructions are read from `preferences.json` at every mint, resumes included.
 - The response is `{"name":"auth_tokens/…"}`, and `name` is the token.
 - The token's setup is authoritative: the client's own setup is ignored.
+- Only the backend mints, for the live hub's own Live client; no route hands a token out.
+
+**Mint failures** (`mintToken` in `src/gemini.js`, an error with a `code`):
+
+| code | when |
+|---|---|
+| `UNKNOWN_MODEL` | the model is not a pinned model id |
+| `INVALID_ARGS` | a resume handle fails `/^[A-Za-z0-9_-]{1,256}$/` |
+| `NO_API_KEY` | no key stored |
+| `GEMINI_ERROR` | the mint failed; the message is `Gemini token mint failed (<status>): <upstream error.message>`. Any run of 8+ characters copied from the key is replaced with `[redacted]`. Upstream headers and body are never forwarded |
+| `STORE_CORRUPT` | `secrets.json` is unreadable JSON or lacks `geminiApiKey`, or `preferences.json` is malformed (see [architecture](architecture.md#on-disk-state)) |
+
+A mint failure fails the start (or the resume) and ends the session; `NO_API_KEY` and `GEMINI_ERROR` reach the devices as the `ended` frame's `code`.
 
 ### Live socket
 
-The page connects to `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=<urlencoded token>`, sends `{"setup":{}}`, and is live on `{"setupComplete":{}}`. Without `setupComplete` within 15 s (`setupTimeoutMs`), the client closes the socket and treats the attempt as failed. Server frames may be text or binary JSON, and empty `{}` frames are ignored. The backend runs the same client (`createLiveSession`) for the [voice endpoint](#voice-endpoint-apivoice), with the same token mint, tool round-trip, cancellation and resume.
+The backend's Live client (`createLiveSession` in `src/liveSession.js`, run by the [live hub](#live-endpoint-apilive)) connects to `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=<urlencoded token>`, sends `{"setup":{}}`, and is live on `{"setupComplete":{}}`. Without `setupComplete` within 15 s (`setupTimeoutMs`), the client closes the socket and treats the attempt as failed. Server frames may be text or binary JSON, and empty `{}` frames are ignored. The page never opens this socket.
 
 **Client → Gemini:**
 
 | message | when |
 |---|---|
-| `{"realtimeInput":{"audio":{"data":"<b64>","mimeType":"audio/pcm;rate=16000"}}}` | mic chunks (16-bit LE mono) while the mic is not paused |
+| `{"realtimeInput":{"audio":{"data":"<b64>","mimeType":"audio/pcm;rate=16000"}}}` | the controlling device's binary frames (16-bit LE mono) while the mic is not paused |
 | `{"realtimeInput":{"audioStreamEnd":true}}` | `pauseMic()` while live, once per pause |
 | `{"realtimeInput":{"text":"CONDUCTOR UPDATE from \"<title>\" (session <id>):\n<text>[\n<footer>]"}}` | announcements; does not interrupt current speech. `<footer>` is the `AWAITING ANSWER` / `AWAITING PLAN APPROVAL` line, naming the tool and `session <id>`, when `ask` is set; when `truncated` and `messageKeys` are set (pending ask or not) a last line names `read_conductor_messages`, the session and each key, to read the update whole. Each key stays on that line. Line breaks (`\n`, `\r`, `\v`, `\f`, U+001C–U+001E, U+0085, U+2028, U+2029) in `<title>`, `<id>` and a plan path in the footer become spaces, and `"` in `<title>` becomes `'`. A `<text>` line that reads as `CONDUCTOR UPDATE` or `AWAITING ` gets a leading `> `: invisible characters (`\p{Cf}`, default-ignorable code points) and combining marks (after NFKD) are dropped, any Unicode space counts as a space, case is ignored, and `AWAITING` must end at a word boundary, when deciding; the same breaks split `<text>` into lines. Look-alike letters and markdown-decorated markers are not caught (accepted residual risk). The transcript shows the title and text unchanged |
 | `{"toolResponse":{"functionResponses":[{"id","name","response":<tool result>}]}}` | after each tool call, unless cancelled; no `scheduling` field |
@@ -254,135 +256,119 @@ The page connects to `wss://generativelanguage.googleapis.com/ws/google.ai.gener
 
 | message | handling |
 |---|---|
-| `serverContent.modelTurn.parts[].inlineData` (`audio/pcm;rate=24000`) | played |
-| `serverContent.inputTranscription.text` / `outputTranscription.text` | merged into You / Gemini bubbles |
-| `serverContent.interrupted` | playback flushed |
-| `serverContent.turnComplete` (+ `interactionStatus`) | transcript bubble closed, unless `interactionStatus` is `IN_PROGRESS` |
-| `toolCall.functionCalls[{id,name,args}]` | `POST api/tools/call`, then `toolResponse` |
+| `serverContent.modelTurn.parts[].inlineData` (`audio/pcm;rate=24000`) | a binary frame to the controlling device |
+| `serverContent.inputTranscription.text` / `outputTranscription.text` | `transcript` frames to every device |
+| `serverContent.interrupted` | an `interrupted` frame to every device; the controller flushes its playback |
+| `serverContent.turnComplete` (+ `interactionStatus`) | a `turn_complete` frame, unless `interactionStatus` is `IN_PROGRESS` |
+| `toolCall.functionCalls[{id,name,args}]` | the tool runs in-process (`callTool` in `src/tools.js`), then `toolResponse` |
 | `toolCallCancellation.ids` | responses for those ids are dropped |
 | `sessionResumptionUpdate{newHandle,resumable}` | handle kept when `resumable` and non-empty |
 | `goAway` | resume: new token with the handle, new socket (old one closed with 1000) |
 
-## Voice endpoint: `/api/voice`
 
-A WebSocket for a thin audio client (a voice client: a Wear OS watch, a phone, a Pi, a CLI). The backend holds the Gemini Live session; the client carries PCM and receives JSON events, live transcripts included. The session has the page's model catalog, voice, custom instructions, tools, system prompt and spoken conductor updates. Handled by `src/voiceUpgrade.js` (gate, keepalive, backpressure), `src/voiceBridge.js` (session) and `src/voiceProtocol.js` (constants, request parse).
+## Live endpoint: `/api/live`
 
-**URL:** `wss://<node>.ts.net[:<funnelPort>]/plugins/code-live/api/voice[?model=<id>][&client=<label>]` through a Tailscale Funnel and the code-conductor plugin proxy; the port is omitted on 443. Standalone or local: `ws://127.0.0.1:<PORT>/api/voice`.
+One WebSocket for every device: each code-live page (any tab, any device) and any non-browser client (a watch, a phone, a CLI). The backend holds at most one Gemini Live session and mirrors it to every connected device. One device at a time is the **controller**: only it sends mic audio, receives model audio, pauses the mic and may stop the session. Every other device is a **viewer**: it sees the state, the transcript, tool calls and conductor updates. Handled by `src/liveUpgrade.js` (gate, keepalive, backpressure), `src/liveHub.js` (session, roles, fan-out) and `src/liveProtocol.js` (constants and parsers).
 
-**Reachability, per hop:**
+**URL:** `api/live` under the page's base, e.g. `wss://<cc host>/plugins/code-live/api/live`; standalone `ws://127.0.0.1:<PORT>/api/live`. Through a Tailscale Funnel and code-hub, add `Authorization: Basic …` on the upgrade.
 
-| hop | effect on the client |
+**Handshake (`parseLiveRequest`):**
+
+| check | refusal |
 |---|---|
-| Tailscale Funnel | ends TLS; the client must trust the node's certificate |
-| code-hub auth proxy (the share's front door) | checks `Authorization: Basic` on the upgrade (`401` otherwise), then forwards every header unchanged, so the header reaches code-live |
-| code-conductor upgrade guard | an upgrade with no `Origin` header passes; a mismatched `Origin` is refused |
-| code-conductor plugin proxy | forwards the upgrade to the backend with the `/plugins/code-live` prefix stripped; `404` for a bad path, `503` when the backend is not running |
+| the request target is origin-form: it starts with a single `/`, holds no backslash, parses, and names no host (so no `//host/…`, `http://host/…`, `/\host/…`, or a `/<tab>/host/…` the URL parser reads as `//host/…`) | `400` |
+| the path is `LIVE_PATH` | `404` (any other path, `/api/voice` included) |
+| `Origin` (`originAllowed`): absent, or an exactly serialized `http(s)` origin whose host:port equals `Host` read under that scheme (the rule of code-conductor's upgrade guard) | `403` |
+| `client` query (optional, a label for log lines): at most one, matching `CLIENT_LABEL_RE` | `400` |
+| the hub holds fewer than `MAX_DEVICES` devices | accepted, then closed `1013` `TOO_MANY_DEVICES` |
 
-**Request headers:**
+The `client` label carries no authority. No subprotocol, no compression (a `permessage-deflate` offer is declined). Frames over `MAX_AUDIO_FRAME_BYTES`, text or binary, close `1009`. The server pings every `PING_INTERVAL_MS`; a peer that misses a pong is terminated.
 
-| header | required | value |
+**On connect** the device gets, in order: `hello`, its `state`, and a `catchup` when a session exists.
+
+**Client → server (text, JSON; `CLIENT_FRAME_TYPES`):**
+
+| frame | who | effect |
 |---|---|---|
-| `Authorization` | through the Funnel | `Basic base64(<share user>:<share password>)` |
-| `X-Code-Live-Resume` | only to resume | the `resumeToken` of the last `ready` (`RESUME_HEADER`; it stays out of the URL) |
-| `Origin` | **must be absent** | any `Origin` is refused `403` (WebSockets skip CORS, so a browser page must not reach the endpoint) |
+| `{"type":"start","model":"<id>"}` | any device, no session running | starts a session with this device as controller; `model` is an id from `GET api/models` |
+| `{"type":"takeover","sessionId":"<id>","epoch":<n>}` | a viewer | compare-and-set: accepted only when `sessionId` and `epoch` equal the current session's; the device becomes controller and the epoch goes up by one. Sent by the current controller it changes nothing and resends its `state` |
+| `{"type":"stop"}` | the controller | ends the session at once (`ended` `stopped`) |
+| `{"type":"mic","paused":<bool>}` | the controller | pauses or resumes the mic; a pause sends Gemini `audioStreamEnd` once |
 
-**Query:**
-- `model` (optional): an id from `GET api/models`, default `MODELS[0].id`. It is ignored on a successful resume.
-- `client` (optional): a label naming the client in the backend's log lines, e.g. `watch`. It must match `CLIENT_LABEL_RE` (`src/voiceProtocol.js`: 1–32 of `A–Z a–z 0–9 . _ -`), else the upgrade is refused `400`; a repeated `client` param is refused `400` too, whatever its values. It carries no authority: it does not select, resume or protect a session. A resume may send a different label; the session takes the latest.
+A frame that does not parse, lacks a field its type needs, or has an unknown `type` gets `error` `BAD_FRAME`; extra fields are ignored.
 
-No subprotocol, no compression. The server pings every 20 s (`pingIntervalMs`); a peer that misses a pong is dropped and can resume.
+**Client → server (binary):** PCM16 little-endian mono at `INPUT_RATE` (16 000 Hz), an even length of 2 … `MAX_AUDIO_FRAME_BYTES`; 100 ms = 3200 bytes recommended.
+- From a viewer: ignored (a frame in flight across a takeover is normal).
+- Empty or odd-length from the controller: close `1007`.
+- While the phase is not `live` (starting, reconnecting): discarded.
+- Held to real time: `AUDIO_BYTES_PER_SEC` with a burst of `AUDIO_BURST_BYTES` (`src/liveHub.js`); a frame over the allowance is dropped without a reply. The allowance is refilled to the burst when a device becomes controller.
+- When the Gemini socket holds more than `MAX_UPSTREAM_BUFFERED_BYTES` unsent, the controller is closed `4509`.
 
-**Handshake refusals (HTTP, before the upgrade):**
+**Server → client (text, JSON):**
 
-| status | from | when |
+| frame | to | when / meaning |
 |---|---|---|
-| `401` | code-hub | missing or wrong Basic credentials |
-| `404` | backend, code-conductor | wrong path (`/api/watch` included); unknown plugin |
-| `403` | backend, code-conductor | an `Origin` header |
-| `400` | backend | a request target that does not parse; a `client` that fails `CLIENT_LABEL_RE`; more than one `client` param |
-| `400` / `426` | `ws` | malformed WebSocket handshake |
-| `503` | code-conductor | the backend is not running |
+| `{"type":"hello","inputRate":16000,"outputRate":24000}` | the device | first frame after the upgrade (`INPUT_RATE`, `OUTPUT_RATE`) |
+| `{"type":"state","role":"controller"\|"viewer","session":<session>\|null}` | each device, its own role | on connect and on every change of phase, controller, epoch or pause, and after a session ends (`session:null`) |
+| `{"type":"catchup","sessionId","entries":[…],"dropped":<n>}` | the device | on connect while a session exists: the session's history, oldest first (see below) |
+| `{"type":"transcript","role":"user"\|"model","text"}` | every device | a live transcription chunk; see [Captions](#captions) |
+| `{"type":"turn_complete"}` | every device | the model turn ended; not sent for `interactionStatus: IN_PROGRESS` |
+| `{"type":"interrupted"}` | every device | the user barged in; the controller drops all queued and playing audio |
+| `{"type":"speaking"}` | the controller | before the first audio frame of a model turn |
+| `{"type":"tool","phase":"call","id","name","args"}` | every device | a [tool](#tools) call |
+| `{"type":"tool","phase":"result","id","name","result"}` | every device | its [result](#tool-results) |
+| `{"type":"tool","phase":"cancelled","ids":[…]}` | every device | Gemini cancelled those calls |
+| `{"type":"announce","id",…}` | every device | a conductor update, the SSE `announce` payload with the same `id`; sent whether or not a session exists. It closes the open caption, as its catch-up entry does, whether or not the page shows this copy |
+| `{"type":"log","entry":{"kind":"status"\|"error","text"}}` | every device | a hub status line, kept in the session's history |
+| `{"type":"ended","sessionId","reason"[,"code"][,"detail"]}` | every device | the session ended; `reason` is one of `END_REASONS`. `failed` carries `detail` (the Live client's error text, or the mint error with the key scrubbed) and, for a mint failure, `code` `NO_API_KEY` or `GEMINI_ERROR`. Followed by `state` with `session:null` |
+| `{"type":"error","code","message"[,…]}` | the sender | a refused client frame; see below. Never followed by a close |
 
-**Retrying a refused handshake:** a `5xx` from any hop (code-conductor's `503` while the backend starts, `502`/`504` from the Funnel or code-hub) is retryable with back-off; a `4xx` is not.
+`<session>` is `{id, model, phase, hasController, epoch, micPaused, startedAt, graceRemainingMs}`: `phase` is `starting`, `live` or `reconnecting`; `id` is random per session; `epoch` starts at 1 and goes up on every takeover and every controller loss; `startedAt` is ms since the epoch; `graceRemainingMs` is the time left before a controller-less session ends, else `null`.
 
-**Client → server:**
+**Server → client (binary):** model audio, to the controller only: PCM16 LE mono at `OUTPUT_RATE` (24 000 Hz), one frame per Gemini audio part, in play order, possibly faster than real time.
 
-| frame | content |
-|---|---|
-| binary | raw PCM16 little-endian mono at **16 000 Hz**; 100 ms = 3200 bytes recommended. Accepted: an even length of 2 … `MAX_AUDIO_FRAME_BYTES` (16 000, 500 ms). Audio sent before `ready`, or during `state: reconnecting`, is discarded. Audio is held to real time: `AUDIO_BYTES_PER_SEC` (32 000 B/s) with a burst of `AUDIO_BURST_BYTES` (64 000 B); a frame that exceeds the allowance is dropped without a reply |
-| text | not accepted, whatever it holds (JSON or not): close `1003` with reason `TEXT_NOT_SUPPORTED` (`TEXT_FRAME_REASON`). Nothing of it reaches Gemini, and the session ends. A text frame over `MAX_AUDIO_FRAME_BYTES` closes `1009`, like any frame |
-| close `1000` | the user hung up: the session ends and is not resumable |
+**Error codes (`ERROR_CODES`):**
 
-**Server → client:**
+| code | when | extra fields |
+|---|---|---|
+| `SESSION_RUNNING` | `start` while a session exists | `sessionId`, `epoch` (what a takeover confirmation names) |
+| `STALE_TAKEOVER` | `takeover` whose `sessionId` or `epoch` is not the current one; the device's `state` follows | |
+| `NO_SESSION` | `takeover` with no session | |
+| `NOT_CONTROLLER` | `stop` or `mic` from a device that is not the controller | |
+| `UNKNOWN_MODEL` | `start` with a model that is not pinned | |
+| `RATE_LIMITED` | `start` beyond `MAX_STARTS` per `START_WINDOW_MS` (counted per backend process, whatever the device) | `retryAfterMs` |
+| `BAD_FRAME` | an unparsable or invalid client text frame | |
 
-| frame | when / meaning |
-|---|---|
-| binary | Gemini audio: raw PCM16 LE mono at **24 000 Hz**, one frame per Gemini audio part, variable size, in play order. It can arrive faster than real time |
-| `{"type":"ready","resumeToken":"<43 chars>","model":"<id>","resumed":<bool>,"inputRate":16000,"outputRate":24000}` | the session is live. The token replaces any earlier one. `resumed:true`: the session was reopened with the stored resumption handle; `false`: a new conversation |
-| `{"type":"state","state":"reconnecting"}` / `{"type":"state","state":"live"}` | Gemini's connection recycle (about every 10 minutes, or an unexpected close with a handle) and its recovery; audio is dropped meanwhile |
-| `{"type":"speaking"}` | before the first audio frame of a model turn |
-| `{"type":"transcript","role":"user"\|"model","text":"<chunk>"}` | live transcription: `user` is the client's speech as Gemini heard it, `model` is Gemini's speech. See [Captions](#captions) |
-| `{"type":"turn_complete"}` | the model turn ended; not sent for `interactionStatus: IN_PROGRESS` |
-| `{"type":"interrupted"}` | the user barged in: drop all queued and playing audio received so far (one socket is ordered, so everything before this frame is stale) |
-| `{"type":"tool","phase":"start","id","name"}` | a [tool](#tools) is running |
-| `{"type":"tool","phase":"end","id","name","ok":<bool>[,"code"]}` | it finished; `code` is the [tool error code](#tool-results) when `ok` is false. No args or results are sent |
-| `{"type":"tool","phase":"cancelled","ids":[…]}` | Gemini cancelled those calls |
-| `{"type":"error","code","message"[,"retryAfterMs"]}` | always followed by a close. `code`: `NO_API_KEY`, `GEMINI_ERROR`, `UNKNOWN_MODEL` (from the token mint), `SESSION_LOST`, `INTERNAL_ERROR`, `RATE_LIMITED`. `RATE_LIMITED` and `INTERNAL_ERROR` come from the endpoint, not the Live session, and both `message`s are fixed text; only `RATE_LIMITED` carries `retryAfterMs` (integer ms; see the connection-rate cap). For every other code `message` is the detail the Live client surfaced. For `NO_API_KEY`, `GEMINI_ERROR` and `UNKNOWN_MODEL` (and a failed resume, which wraps a mint error) it is the token-mint error, built by `src/gemini.js` with the API key scrubbed out. For a Live close it is built from Gemini's close code and reason (`Gemini closed the connection (<code>: <reason>)`); that path has no scrubbing, since the Live connection holds only the ephemeral token and never the key |
+**Catch-up entries** (`src/sessionLog.js`), in the order a live viewer renders them: `{kind:"user"|"model", text, open?}` (consecutive chunks of one role coalesced into one bubble; a chunk of the other role, any other entry, `turn_complete` or `interrupted` closes it; the bubble still open is the last entry and carries `open: true`, and the next live chunk of its role continues it), `{kind:"tool_call", id, name, args}`, `{kind:"tool_result", id, name, result}`, `{kind:"tool_cancelled", ids}`, `{kind:"announce", announce}` (the update with its `id`), `{kind:"status"|"error", text}`. The log keeps at most `MAX_LOG_ENTRIES` entries and `MAX_LOG_CHARS` of JSON; the oldest go first, counted in `dropped`.
 
-A client ignores unknown `type` values.
+**Close codes (`CLOSE`):**
+
+| code | name | when | the client should |
+|---|---|---|---|
+| 1001 | `GOING_AWAY` | the backend stops (the session ends `shutdown`) | reconnect after a back-off; nothing survives a restart |
+| 1007 | `INVALID_PAYLOAD` | an empty or odd-length audio frame from the controller | fix the client |
+| 1009 | `TOO_BIG` | any frame over `MAX_AUDIO_FRAME_BYTES` | fix the client |
+| 1013 | `TRY_AGAIN_LATER` | `TOO_MANY_DEVICES`: `MAX_DEVICES` already connected | retry later |
+| 4508 | `SLOW_CONSUMER` | more than `MAX_BUFFERED_BYTES` (`src/liveUpgrade.js`) unsent to the device | reconnect; the close frame is best-effort |
+| 4509 | `UPSTREAM_STALLED` | the Gemini socket holds more than `MAX_UPSTREAM_BUFFERED_BYTES` of the controller's audio | reconnect and take back |
+
+`NORMAL` (1000) and `INTERNAL` (1011) are standard codes the server does not send unprompted.
+
+**Session rules:**
+
+- **One session.** `start` while one exists is refused `SESSION_RUNNING`; the device offers a takeover instead.
+- **Takeover by compare-and-set.** A device confirms against the `sessionId` and `epoch` of the latest `state` it saw. Of two takeovers confirmed against one epoch, the first wins and bumps the epoch; the second gets `STALE_TAKEOVER` and the new `state`. A takeover never grabs a session other than the one confirmed. An accepted takeover keeps the Gemini connection (no new mint), resumes a paused mic, sends every device its new `state` (the previous controller turns `viewer` before any further model audio), logs `Control moved to another device.` (or `A device took control.` when there was none), and speaks queued conductor updates.
+- **Controller loss and grace.** When the controller's socket closes, whatever the code (`4508`, `4509` included), the session loses its controller, the epoch goes up, and a timer of `CONTROLLER_GRACE_MS` (`src/liveHub.js`) starts; devices see `hasController:false` with `graceRemainingMs` and a status line. Only an accepted takeover cancels it; when it fires with no controller, the session ends `grace_expired`. Model audio meanwhile is dropped.
+- **Reclaim.** A device whose socket dropped while it controlled a session sends `takeover` with the epoch of its first `state` after reconnecting, without asking, when that state shows the same session with `hasController:false`. The compare-and-set makes this safe against a concurrent takeover.
+- **Explicit ends** are immediate, whatever the grace: `stop` (`stopped`), Gemini failing or closing without a resumption handle (`failed`), and backend shutdown (`shutdown`). A Gemini resume (`goAway`) shows as `reconnecting` then `live` and keeps the session.
+- **Conductor updates** are spoken with `formatAnnouncement` (`src/announceText.js`; text as in [Live socket](#live-socket)) at once when a device controls a `live` session. Otherwise they are queued, at most `MAX_QUEUED_ANNOUNCEMENTS` newest; when a controller is back on a `live` session, `DROPPED_MARKER(n)` goes first if older ones were dropped (it starts with `code-live notice:`, so it cannot pose as a conductor), then the queue in order. Every device is sent every update whether or not it is spoken.
+- **What a device reaches:** any device on the endpoint can take control and so drive the same Gemini session, which can call every [tool](#tools), approval included. The gates are the front door (code-conductor's auth, or Basic Auth through the Funnel) and the `Origin` rule.
+- **Never logged:** the request URL and query (except a `client` label that passed `CLIENT_LABEL_RE`), headers, transcripts, tool arguments and results, and the content of any frame.
 
 ### Captions
 
-- **Chunks are increments.** `text` is a non-empty string exactly as Gemini sent it (no trimming: a chunk may start with a space). Append it to the open caption of its `role`.
-- **Two independent captions, one per role.** Never merge chunks across roles. Gemini does not order the user's transcription against the model's output, so `user` chunks can arrive after the reply's `speaking`, audio or `model` chunks.
-- **No chunk is marked final.** Gemini gives transcription no final marker. A caption is open from its first chunk until the next `turn_complete`, `interrupted`, `state` or `ready` frame, each of which closes **both** captions; the next chunk of a role then opens a new one. Within one Gemini message the endpoint sends the transcript chunks before the `interrupted` or `turn_complete` it carries.
-- **Late user chunks.** A `user` chunk that arrives after the closing `turn_complete` opens a new caption, which the next closer ends.
-- **Live only.** Transcripts are never queued, stored or replayed: a chunk produced while no socket is attached is lost, and a resumed session does not resend the earlier turns.
-- **Everything Gemini says aloud is captioned.** `model` captions include the spoken conductor updates (and the drop note) as well as replies to the user, so a `model` caption does not always answer something the user said.
+- **Chunks are increments.** `text` is a non-empty string exactly as Gemini sent it (no trimming: a chunk may start with a space). Append it to the open caption when that caption is of the chunk's `role`; otherwise it opens a new caption.
+- **One open caption at a time.** A chunk of the other `role`, a `tool`, `log` or `announce` frame, `turn_complete` or `interrupted` closes it; a `state` frame (a Gemini resume included) does not. Gemini does not order the user's transcription against the model's output, so `user` chunks can arrive after the reply's `speaking`, audio or `model` chunks, and an interleaving splits a caption in two.
+- **No chunk is marked final.** A caption stays open until one of the frames above closes it. The catch-up log follows the same rule, so a device that joins mid-caption gets it as an `open: true` entry and continues it with the next live chunk.
+- **Everything Gemini says aloud is captioned**, the spoken conductor updates (and the drop note) included.
 - **Best effort.** A spoken turn may have no transcript, or one that differs from the audio.
-- **After a local interrupt** (see Echo), the server keeps sending that turn's `model` chunks until its `turn_complete`, since it is not told. A client that hides the cut-off reply drops `model` chunks until the next closer.
-
-**Close codes (server → client):**
-
-| code | name | resumable | the client should |
-|---|---|---|---|
-| 1000 | normal | no | reply to its own 1000 |
-| 1001 | going away (backend stopping) | no (state is in memory) | reconnect fresh after a back-off |
-| 1003 | `TEXT_NOT_SUPPORTED`: a text frame within `MAX_AUDIO_FRAME_BYTES` (close reason `TEXT_NOT_SUPPORTED`) | no | send no text frames |
-| 1007 | empty or odd-length audio frame | no | fix the client |
-| 1009 | any frame, text or binary, over `MAX_AUDIO_FRAME_BYTES` | no | fix the client |
-| 1011 | internal error | no | reconnect fresh |
-| 4400 | `BAD_REQUEST`: unknown `model` (after an `error` frame) | no | fix the request |
-| 4409 | `SUPERSEDED`: another connection took over (a fresh connect, or a resume that reused the token) | no | stop; do not fight the newer one. On a connection the client has already abandoned, treat it as stale, not fatal |
-| 4429 | `RATE_LIMITED`: more than `MAX_CONNECTS` (10) connections upgraded within `CONNECT_WINDOW_MS` (60 s), after an `error` frame `RATE_LIMITED` | no (nothing was started) | wait `retryAfterMs`, then resume with the same token; see the connection-rate cap |
-| 4500 | `SESSION_FAILED` (after an `error` frame) | no | show `message`; reconnect fresh on the user's tap |
-| 4508 | `SLOW_CONSUMER`: more than `maxBufferedBytes` (2 MiB) unsent | yes | resume; the close frame is best-effort, so the client may see only a dropped socket |
-| 4509 | `UPSTREAM_STALLED`: the Gemini connection holds more than `MAX_UPSTREAM_BUFFERED_BYTES` (1 MiB) of unsent audio | yes | resume |
-
-**Session, resume and queue:**
-
-- **One session per backend process, whatever the client.** A connection without a matching token ends any existing session (an attached socket gets `4409`) and starts a new one.
-- **Detach:** any socket loss other than a client close `1000` (no close frame, a missed pong, `4508`, `4509`, any other code from the client) closes the Gemini connection at once and keeps the resumption handle for `RESUME_GRACE_MS` (120 s).
-- **Resume:** reconnect within that window with `X-Code-Live-Resume`.
-  - **Token validity:** a token stays valid until the next `ready` is sent. The token is random, held in memory and never logged; each `ready` issues a new one and invalidates the previous.
-  - **A drop between upgrade and `ready` does not spend the token:** present the same token again.
-  - **A second use of the token while an earlier attempt is still connecting** supersedes the earlier attempt (`4409` to that earlier socket) and continues the same session. A client must treat a `4409` on a connection it has already abandoned as stale, not fatal.
-  - An expired or unknown token (including one replaced by a later `ready`) is a fresh connection (`resumed:false`).
-  - If Gemini refuses the handle, the endpoint starts one fresh session and reports `resumed:false`.
-  - Suggested back-off: 0.5 s, 1 s, 2 s, 4 s … within the window, then a fresh connect.
-- **After the window the server keeps no state and no bound** on fresh reconnects beyond the connection-rate cap below; how long to keep reconnecting is the client's choice.
-- **Connection-rate cap:**
-  - The cap counts every completed upgrade, fresh or resume, whether or not a Gemini token is minted (an attempt that ends in `UNKNOWN_MODEL` or `NO_API_KEY` counts although none is; most attempts do mint one), so a connect → drop loop spends one per cycle. At most `MAX_CONNECTS` (10) are accepted per rolling `CONNECT_WINDOW_MS` (60 s).
-  - The client keeps its attempts to at most `MAX_CONNECTS` per rolling `CONNECT_WINDOW_MS` regardless of success, for example at least 6 s between attempts even after a `ready`.
-  - A refused attempt gets an `error` frame `{"type":"error","code":"RATE_LIMITED","message":…,"retryAfterMs":<ms>}`, then close `4429`. `retryAfterMs` is the time until the oldest counted attempt leaves the window.
-  - A refusal touches nothing: the session, its resume token and the grace timer are as they were. Wait `retryAfterMs`, then resume with the same token.
-- **Upstream bounds:** inbound audio is held to real time (see above). If the Gemini connection's unsent backlog exceeds `MAX_UPSTREAM_BUFFERED_BYTES` the client is detached with close `4509` and can resume.
-- **The server never closes with an unprompted `1000`.** It sends `1000` only to echo the client's own `1000`; every other server-initiated close uses a code in the table above.
-- **Shutdown:** the server closes every client socket with `1001`, and terminates a socket whose peer has not finished closing after `CLOSE_GRACE_MS` (2 s).
-- **Pings and compression:** a client-initiated ping is answered with a pong, and a `permessage-deflate` offer is declined (nothing is negotiated). Both are harmless.
-- **Conductor updates** use `formatAnnouncement` (the text the page injects; see [Live socket](#live-socket)). Spoken at once while live; otherwise (connecting, reconnecting, detached) queued, at most `MAX_QUEUED_ANNOUNCEMENTS` (10) newest. On the next `live`, the endpoint sends `DROPPED_MARKER(n)` first when older ones were dropped (it starts with `code-live notice:` so it cannot pose as a conductor and asks only for reads), then the queue in order.
-- **What a client reaches:** everything the page's voice reaches. Speech goes to the same Gemini session setup, so Gemini can call every [tool](#tools), approval included, against every live conductor. The only gates are the front door's Basic Auth and the `Origin` refusal.
-- **Echo and interrupt:** the server does no echo handling, and the protocol has no echo, barge-in or interrupt message (Gemini Live has no explicit interrupt under automatic activity detection).
-  - **Built-in speaker:** the client mutes its microphone while Gemini's audio plays and for a short tail after playback drains. It keeps sending silence frames at the normal cadence, so the server sees an unbroken audio stream. The user interrupts with a local action, which flushes playback, drops the rest of that turn's audio and reopens the microphone; the server is not told.
-  - **Headset or earbuds:** the microphone stays open, and a spoken barge-in is Gemini's own activity detection, answered by an `interrupted` frame.
-- **Never logged:** the request URL and query (except a `client` label that passed `CLIENT_LABEL_RE`), headers (`Authorization` included), the token, transcripts, and the content of any frame. Log lines are fixed strings, close codes and that label.

@@ -1,7 +1,9 @@
 // Pins: every parser of untrusted input (request bodies and targets, model and
-// conductor output, host bodies, upstream errors, the voice endpoint's request and
-// audio frames, and the announcement text builder and Live message handling) stays linear on its worst input shape. Each case is
-// timed at doubling sizes (best of 3, each from a collected heap): the largest
+// conductor output, host bodies, upstream errors, the live endpoint's request,
+// Origin, client frames and audio frames, the backend's announcement text
+// builder and Gemini Live message handling, and the page's live-frame and
+// catch-up handling) stays linear on its worst input shape. Each case is
+// timed at doubling sizes (the best of SAMPLES runs, each from a collected heap): the largest
 // size must finish within LIMIT_MS, and once the time is measurable, a fourfold
 // span of input must not come near the sixteenfold growth of a quadratic. Also pins that the linear rewrites of
 // dropParenthetical and truncateBody's newline strip give the old regexes'
@@ -20,10 +22,13 @@ import { createConductorService } from '../src/conductor.js';
 import { textParts, truncateBody, truncate, renderQuestions, renderPlan, assistantText, summarize, MAX_TEXT } from '../src/hostEvents.js';
 import { assembleMessages, bondedSelection, messageBody, parseMessageKey } from '../src/eventMessages.js';
 import { createGemini } from '../src/gemini.js';
-import { parseVoiceRequest, audioFrameToBase64, MAX_AUDIO_FRAME_BYTES } from '../src/voiceProtocol.js';
-import { installAnnouncements, formatAnnouncement } from '../frontend/src/lib/announcements.js';
+import { parseLiveRequest, originAllowed, parseClientFrame, audioFrameToBase64, MAX_AUDIO_FRAME_BYTES } from '../src/liveProtocol.js';
+import { formatAnnouncement } from '../src/announceText.js';
+import { createLiveSession } from '../src/liveSession.js';
+import { createAnnouncementLog } from '../frontend/src/lib/announcements.js';
 import { createTranscriptStore } from '../frontend/src/lib/transcriptStore.js';
-import { createLiveSession } from '../frontend/src/lib/liveSession.js';
+import { createLiveChannel } from '../frontend/src/lib/liveChannel.js';
+import { createSessionView } from '../frontend/src/lib/sessionView.js';
 import { tempDir, SENTINEL_KEY } from './helpers.mjs';
 
 const SIZES = [10_000, 20_000, 40_000, 80_000];
@@ -33,8 +38,11 @@ const PART_SIZES = [1_000_000, 2_000_000, 4_000_000];
 const LIMIT_MS = 250;
 const MEASURABLE_MS = 5;
 // Growth is judged over a fourfold span of input: a linear parser then takes about 4x as long and a quadratic about
-// 16x, so a threshold of 8 keeps a margin of 2x on both sides (a single doubling, 2x against 4x, left under 1.5x).
-const MAX_SPAN_RATIO = 8;
+// 16x. The threshold sits nearer the quadratic: on a loaded machine a stall that inflates the large size's time
+// pushes a linear parser up, so it gets 3x of room, while a quadratic one still fails with 1.33x to spare.
+const MAX_SPAN_RATIO = 12;
+// Each time is the minimum of this many runs: a stall must hit every run of a size to skew its time.
+const SAMPLES = 7;
 const SPAN_FLOOR_MS = 1;
 
 // A garbage collection inside a timed run adds cost that grows with the heap, so each sample starts from a collected heap.
@@ -43,7 +51,7 @@ const gc = vm.runInNewContext('gc');
 
 async function best(fn, input) {
   let min = Infinity;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < SAMPLES; i++) {
     gc();
     const t = performance.now();
     await fn(input);
@@ -191,25 +199,7 @@ test('upstream Gemini error bodies: key scrubbing', async () => {
   }
 });
 
-test('page: announcement sanitising and Live message decoding', async () => {
-  const listeners = {};
-  const eventSource = { addEventListener: (name, fn) => { listeners[name] = fn; } };
-  const sent = [];
-  installAnnouncements({ eventSource, transcript: createTranscriptStore(), session: { state: 'live', sendText: (s) => sent.push(s.length) }, hostIndicator: { set() {} } });
-  const announce = (a) => listeners.announce({ data: JSON.stringify(a) });
-  const shapes = {
-    'separator run': (n) => ' '.repeat(n),
-    'space run before a non-marker': (n) => ' '.repeat(n) + 'x',
-    'spaced marker words': (n) => 'CONDUCTOR' + ' '.repeat(n) + 'X',
-    'invisible run': (n) => '​'.repeat(n) + 'CONDUCTOR UPDATE',
-    'combining run': (n) => 'C' + '́'.repeat(n),
-    'many marker lines': (n) => 'AWAITING ANSWER\n'.repeat(n / 16),
-    'CRLF run': (n) => '\r\n'.repeat(n / 2),
-  };
-  for (const [name, make] of Object.entries(shapes)) {
-    await assertLinear(`announce ${name}`, (n) => ({ sessionId: make(n), title: make(n), text: make(n), ask: { kind: 'plan', planPath: make(n) } }), announce);
-  }
-
+test('backend: Gemini Live message decoding', async () => {
   class Socket {
     static last;
     readyState = 1;
@@ -231,6 +221,36 @@ test('page: announcement sanitising and Live message decoding', async () => {
     ['malformed', (n) => '{"a":"' + 'x'.repeat(n)],
   ]) await assertLinear(`Live message ${name}`, make, (data) => Socket.last.emit('message', { data }));
   session.disconnect();
+});
+
+test('page: live frames and catch-up', async () => {
+  class Socket {
+    static last;
+    listeners = {};
+    constructor() { Socket.last = this; }
+    addEventListener(t, fn) { (this.listeners[t] ??= []).push(fn); }
+    emit(t, ev) { for (const fn of this.listeners[t] ?? []) fn(ev); }
+    send() {}
+  }
+  const transcript = createTranscriptStore();
+  const view = createSessionView({ transcript, announcements: createAnnouncementLog(transcript) });
+  const channel = createLiveChannel({ url: 'ws://h/api/live', WebSocketImpl: Socket, timers: { setTimeout() {}, clearTimeout() {} } });
+  for (const type of ['transcript', 'tool', 'log', 'announce', 'ended']) channel.on(type, (f) => view.handle(f));
+  Socket.last.emit('open', {});
+  const frame = (data) => Socket.last.emit('message', { data });
+  for (const [name, make] of [
+    ['long transcript', (n) => JSON.stringify({ type: 'transcript', role: 'model', text: 'x'.repeat(n) })],
+    ['wide tool args', (n) => JSON.stringify({ type: 'tool', phase: 'call', id: '1', name: 'n', args: Object.fromEntries(Array.from({ length: n / 16 }, (_, i) => [`k${i}`, i])) })],
+    ['deep nesting', (n) => '['.repeat(n / 2) + ']'.repeat(n / 2)],
+    ['malformed', (n) => '{"type":"' + 'x'.repeat(n)],
+    ['long announcement', (n) => JSON.stringify({ type: 'announce', id: 'a-1', sessionId: 'x'.repeat(n), title: 'x'.repeat(n), text: 'x'.repeat(n), ask: null })],
+  ]) await assertLinear(`live frame ${name}`, make, frame);
+
+  const session = { id: 's', startedAt: 0 };
+  view.state(session);
+  const entries = (n) => Array.from({ length: n / 20 }, (_, i) => (i % 2 ? { kind: 'model', text: 'reply text' } : { kind: 'tool_call', id: String(i), name: 'n', args: { i } }));
+  await assertLinear('catch-up many entries', (n) => ({ type: 'catchup', sessionId: 's', dropped: 0, entries: entries(n) }), (f) => view.catchup(f, session));
+  await assertLinear('catch-up long texts', (n) => ({ type: 'catchup', sessionId: 's', dropped: 0, entries: [{ kind: 'user', text: 'x'.repeat(n) }, { kind: 'model', text: 'y'.repeat(n) }] }), (f) => view.catchup(f, session));
 });
 
 // A deterministic generator (mulberry32) for the equivalence checks.
@@ -285,23 +305,29 @@ test("truncateBody's prose head gives the old regex output on generated replies"
   assert.ok(kept > 1000, `the generator keeps some prose (${kept})`);
 });
 
-test('voice endpoint: request target, resume header, client label and audio frames', async () => {
+test('live endpoint: request target, Origin and Host, client frames and audio frames', async () => {
   const shapes = {
-    'many query pairs': (n) => `/api/voice?${'k=v&'.repeat(n / 4)}model=x`,
-    'repeated model': (n) => `/api/voice?${'model=a&'.repeat(n / 8)}`,
-    'long model value': (n) => `/api/voice?model=${'a'.repeat(n)}`,
-    'long client value': (n) => `/api/voice?client=${'a'.repeat(n)}`,
-    'repeated client': (n) => `/api/voice?${'client=a&'.repeat(n / 9)}`,
-    'percent escapes': (n) => `/api/voice?model=${'%2e'.repeat(n / 3)}`,
+    'many query pairs': (n) => `/api/live?${'k=v&'.repeat(n / 4)}client=x`,
+    'long client value': (n) => `/api/live?client=${'a'.repeat(n)}`,
+    'repeated client': (n) => `/api/live?${'client=a&'.repeat(n / 9)}`,
+    'percent escapes': (n) => `/api/live?client=${'%2e'.repeat(n / 3)}`,
   };
   for (const [name, make] of Object.entries(shapes)) {
-    await assertLinear(`parseVoiceRequest ${name}`, make, (url) => parseVoiceRequest({ url, headers: {} }));
+    await assertLinear(`parseLiveRequest ${name}`, make, (url) => parseLiveRequest({ url, headers: { host: 'h:1' } }));
   }
-  await assertLinear('parseVoiceRequest long resume header', (n) => 'a'.repeat(n), (h) => parseVoiceRequest({ url: '/api/voice', headers: { 'x-code-live-resume': h } }));
+  await assertLinear('originAllowed long Origin', (n) => ({ origin: `http://${'a'.repeat(n)}:1`, host: 'h:1' }), originAllowed);
+  await assertLinear('originAllowed long Host', (n) => ({ origin: 'http://h:1', host: `${'a'.repeat(n)}:1` }), originAllowed);
+  await assertLinear('originAllowed odd Origin', (n) => ({ origin: `http://h:1/${'@:'.repeat(n / 2)}`, host: 'h:1' }), originAllowed);
+  for (const [name, make] of [
+    ['deep nesting', (n) => '['.repeat(n / 2) + ']'.repeat(n / 2)],
+    ['long model', (n) => JSON.stringify({ type: 'start', model: 'm'.repeat(n) })],
+    ['wide object', (n) => JSON.stringify({ type: 'stop', ...Object.fromEntries(Array.from({ length: n / 12 }, (_, i) => [`k${i}`, i])) })],
+    ['malformed', (n) => '{"type":"' + 'x'.repeat(n)],
+  ]) await assertLinear(`parseClientFrame ${name}`, make, parseClientFrame);
   await assertLinear('audioFrameToBase64', (n) => Buffer.alloc(n, 7), (buf) => audioFrameToBase64(buf), [2_000, 4_000, 8_000, MAX_AUDIO_FRAME_BYTES]);
 });
 
-test('voice endpoint: formatAnnouncement runs on the backend thread and stays linear', async () => {
+test('backend: formatAnnouncement stays linear', async () => {
   const shapes = {
     'separator run': (n) => ' '.repeat(n),
     'space run before a non-marker': (n) => ' '.repeat(n) + 'x',

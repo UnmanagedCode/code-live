@@ -4,7 +4,9 @@ import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { WebSocket } from 'ws';
 import { loadConfig } from '../src/config.js';
+import { callTool as dispatchTool } from '../src/tools.js';
 import { buildDeps, createServer } from '../server.js';
 
 // Models whose real-API smoke tests check connect and spoken replies only (no tool round-trip).
@@ -34,15 +36,15 @@ export async function waitFor(fn, { timeoutMs = 2000, what = 'condition' } = {})
 // the first open; `root` reuses an existing root (restart tests);
 // `distDir` serves another UI build than frontend/dist; `fetchImpl` replaces the
 // backend's outbound fetch (under a test DOM, the global fetch is the DOM's);
-// `voice` / `voiceUpgrade` override the voice endpoint's and its transport's options.
-export async function startApp({ gemini, host, root: givenRoot, now, distDir, fetchImpl, link = {}, startLink = true, reconcileOnStart = true, voice, voiceUpgrade } = {}) {
+// `live` / `liveUpgrade` override the live hub's and its transport's options.
+export async function startApp({ gemini, host, root: givenRoot, now, distDir, fetchImpl, link = {}, startLink = true, reconcileOnStart = true, live, liveUpgrade } = {}) {
   const root = givenRoot ?? await tempDir();
   const config = loadConfig({
     CONDUCTOR_PLUGIN_DATA_DIR: dataDirIn(root),
     CONDUCTOR_URL: host ? host.url : 'http://127.0.0.1:9',
     CODE_LIVE_GEMINI_BASE: gemini ? gemini.base : 'http://127.0.0.1:9',
   });
-  const deps = await buildDeps(config, { now, distDir, fetchImpl, voice, voiceUpgrade, link: { baseDelayMs: 5, maxDelayMs: 40, ackTimeoutMs: 300, ...link } });
+  const deps = await buildDeps(config, { now, distDir, fetchImpl, live, liveUpgrade, link: { baseDelayMs: 5, maxDelayMs: 40, ackTimeoutMs: 300, ...link } });
   const server = createServer(deps);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -60,7 +62,7 @@ export async function startApp({ gemini, host, root: givenRoot, now, distDir, fe
     async stop({ keepRoot = false } = {}) {
       deps.link.stop();
       deps.sse.closeAll();
-      deps.voiceUpgrade.closeAll();
+      deps.liveUpgrade.closeAll();
       server.closeAllConnections?.();
       await new Promise((r) => server.close(r));
       if (!keepRoot) await fs.rm(root, { recursive: true, force: true });
@@ -129,7 +131,49 @@ export async function fixtureDist() {
   return dir;
 }
 
-export const callTool = (app, name, args) => req(`${app.url}/api/tools/call`, { method: 'POST', body: { name, args } }).then((r) => r.json);
+// Runs a tool as the live hub does, in process; the result goes through JSON as it does on its way to Gemini.
+export const callTool = async (app, name, args) => JSON.parse(JSON.stringify(await dispatchTool(name, args, app.deps.service)));
+
+// A device on the live endpoint: a `ws` client that records every frame it receives
+// (`{binary:true, data:Buffer}` or `{binary:false, data:<parsed JSON>}`).
+// `next(pred)` resolves with the first unconsumed frame matching `pred`.
+// `wsOptions` passes options to the `ws` client (e.g. autoPong, perMessageDeflate).
+export function liveClient(app, { origin, client, query, headers = {}, path = '/api/live', wsOptions = {} } = {}) {
+  const q = query ?? (client !== undefined ? `?client=${client}` : '');
+  const ws = new WebSocket(app.url.replace('http', 'ws') + path + q, { headers: { ...headers, ...(origin !== undefined ? { origin } : {}) }, perMessageDeflate: false, ...wsOptions });
+  const frames = [];
+  ws.on('error', () => {});
+  ws.on('message', (data, binary) => {
+    frames.push(binary ? { binary: true, data: Buffer.from(data) } : { binary: false, data: JSON.parse(data.toString('utf8')) });
+  });
+  const closeInfo = { reason: null };
+  const closed = new Promise((resolve) => ws.on('close', (code, reason) => { closeInfo.reason = reason.toString('utf8'); resolve(code); }));
+  const refused = new Promise((resolve) => ws.on('unexpected-response', (_req, res) => { res.resume(); resolve(res.statusCode); }));
+  const opened = new Promise((resolve) => ws.on('open', resolve));
+  const find = (pred) => frames.find((f) => !f._used && pred(f));
+  return {
+    ws,
+    frames,
+    closed,
+    closeInfo,
+    refused,
+    opened,
+    send(obj) { ws.send(typeof obj === 'string' ? obj : JSON.stringify(obj)); },
+    sendAudio(buf) { ws.send(buf, { binary: true }); },
+    async next(pred, what = 'a frame') {
+      const f = await waitFor(() => find(pred), { what });
+      Object.defineProperty(f, '_used', { value: true, enumerable: false, writable: true });
+      return f;
+    },
+    // The next unconsumed JSON frame of `type` (and matching `pred`).
+    async json(type, pred = () => true) {
+      return (await this.next((f) => !f.binary && f.data.type === type && pred(f.data), `a ${type} frame`)).data;
+    },
+    // The latest `state` frame received so far.
+    lastState() { return frames.filter((f) => !f.binary && f.data.type === 'state').at(-1)?.data; },
+    types: () => frames.map((f) => (f.binary ? 'binary' : f.data.type)),
+  };
+}
 
 // Minimal SSE client over node:http, parsing `id`/`event`/`data` frames.
 export function sseClient(url, { lastEventId } = {}) {

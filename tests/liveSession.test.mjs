@@ -1,23 +1,31 @@
-// Pins: the browser Live client connects with a backend-minted token, decodes
-// binary frames into events, round-trips tool calls through the backend
-// (skipping cancelled ones), injects text as realtimeInput, and resumes with
+// Pins: the backend's Live client (src/liveSession.js) connects with a minted
+// token, decodes binary frames into events, round-trips tool calls through the
+// tool dispatcher (skipping cancelled ones), injects text as realtimeInput, and resumes with
 // the latest handle on goAway or a drop until it gives up. The mic pause gates
 // audio only (one audioStreamEnd, text still flows), survives reconnects on the
-// same handle, and is cleared by every state other than live/reconnecting.
+// same handle, and is cleared by every state other than live/reconnecting. A
+// socket constructor that throws with the URL fails the connect or the resume
+// with a fixed message that carries neither the token nor the Gemini URL.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLiveSession } from '../frontend/src/lib/liveSession.js';
-import { createApi } from '../frontend/src/lib/api.js';
+import { createLiveSession } from '../src/liveSession.js';
+import { callTool } from '../src/tools.js';
 import { startFakeGemini } from './fakes/fakeGemini.mjs';
 import { startFakeHost } from './fakes/fakeHost.mjs';
 import { startApp, waitFor, SENTINEL_KEY, CONDUCTOR_A, WORKER } from './helpers.mjs';
+
+// The api the live hub gives the session: the backend's own mint and tool dispatcher.
+const backendApi = (app) => ({
+  mintToken: (model, handle) => app.deps.gemini.mintToken({ modelId: model, resumeHandle: handle }),
+  callTool: (name, args) => callTool(name, args, app.deps.service),
+});
 
 async function setup(t, apiOverrides = {}, sessionOpts = {}) {
   const gemini = await startFakeGemini();
   const host = await startFakeHost({ instances: [CONDUCTOR_A, WORKER] });
   const app = await startApp({ gemini, host });
   await app.deps.keyStore.set(SENTINEL_KEY);
-  const api = { ...createApi((u, o) => fetch(new URL(u, app.url + '/'), o)), ...apiOverrides };
+  const api = { ...backendApi(app), ...apiOverrides };
   const events = [];
   const session = createLiveSession({ api, onEvent: (e) => events.push(e), resumeDelayMs: 0, ...sessionOpts });
   t.after(async () => { session.disconnect(); await app.stop(); await host.close(); await gemini.close(); });
@@ -35,17 +43,6 @@ test('connect mints a token, sends an empty setup and goes live', async (t) => {
   const s = await gemini.session(0);
   assert.deepEqual(s.messages[0], { setup: {} });
   assert.equal(mints(gemini)[0].body.bidiGenerateContentSetup.model, 'models/gemini-3.1-flash-live-preview');
-});
-
-test('a token request that never answers ends the attempt in error', async (t) => {
-  // Pins: the browser's token request is time-bounded, so a connect that is stuck on
-  // an unanswered POST api/token ends in `error` instead of staying `connecting`.
-  const hang = (u, o) => new Promise((_, reject) => o.signal.addEventListener('abort', () => reject(o.signal.reason)));
-  const { events, session } = await setup(t, { mintToken: createApi(hang, { tokenTimeoutMs: 20 }).mintToken });
-  await session.connect('gemini-3.8-live');
-  assert.equal(session.state, 'error');
-  assert.deepEqual(states(events), ['connecting', 'error']);
-  assert.match(events.at(-1).detail, /^No response from the backend within /);
 });
 
 test('binary server frames become events; empty messages are ignored', async (t) => {
@@ -169,6 +166,32 @@ test('repeated resume failures end in error', async (t) => {
   assert.match(events.at(-1).detail, /resume/);
 });
 
+test('a socket constructor that throws with the URL fails connect and resume with a fixed message', async (t) => {
+  for (const throwFrom of [1, 2]) {
+    let built = 0;
+    class Throwing extends globalThis.WebSocket {
+      constructor(url) {
+        if (++built >= throwFrom) throw new Error(`Unexpected server response at ${url}`);
+        super(url);
+      }
+    }
+    const { gemini, events, session } = await setup(t, {}, { WebSocketImpl: Throwing });
+    if (throwFrom === 1) {
+      await session.connect('gemini-3.8-live');
+      assert.equal(session.state, 'error');
+    } else {
+      await session.connect('gemini-3.8-live');
+      const s0 = await gemini.session(0);
+      s0.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
+      s0.send({ goAway: { timeLeft: '1s' } });
+      await waitFor(() => session.state === 'error');
+      assert.equal(built, 6, 'one connect + five resume attempts');
+    }
+    const detail = events.at(-1).detail;
+    assert.equal(detail, throwFrom === 1 ? 'Could not open the Gemini Live connection.' : 'Could not resume the session: Could not open the Gemini Live connection.');
+  }
+});
+
 // Records every timer delay; resume waits fire at once, the setup timeout never does.
 function recordingTimers(setupTimeoutMs) {
   const delays = [];
@@ -185,10 +208,10 @@ function recordingTimers(setupTimeoutMs) {
   };
 }
 
-test('resume attempts are spaced out and survive a backend outage of a few seconds', async (t) => {
-  // Pins: a resume that meets a 503 from the backend (its restart backoff)
-  // waits resumeDelayMs * 2^(n-1) before the next attempt, and the call is
-  // live again on the original handle once the backend answers.
+test('resume attempts are spaced out and survive a few failed mints', async (t) => {
+  // Pins: a resume whose mint fails waits resumeDelayMs * 2^(n-1) before the
+  // next attempt, and the call is live again on the original handle once a
+  // mint goes through.
   const { delays, timers } = recordingTimers(60000);
   let real;
   let resumeCalls = 0;
@@ -198,7 +221,7 @@ test('resume attempts are spaced out and survive a backend outage of a few secon
       return real.mintToken(model, h);
     },
   }, { resumeDelayMs: 1000, setupTimeoutMs: 60000, timers });
-  real = createApi((u, o) => fetch(new URL(u, app.url + '/'), o));
+  real = backendApi(app);
   await session.connect('gemini-3.8-live');
   const s0 = await gemini.session(0);
   s0.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
@@ -226,7 +249,7 @@ test('disconnect during the wait between resume attempts stops the loop', async 
       return Promise.reject(new Error('HTTP 503'));
     },
   }, { resumeDelayMs: 1000, timers });
-  real = createApi((u, o) => fetch(new URL(u, app.url + '/'), o));
+  real = backendApi(app);
   await session.connect('gemini-3.8-live');
   const s0 = await gemini.session(0);
   s0.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });

@@ -126,10 +126,10 @@ describe('SettingsPane', () => {
     const api = fakeApi();
     const { voice, voiceStatus, user } = await mount(api);
     await user.selectOptions(voice, 'Puck');
-    await waitFor(() => expect(voiceStatus.textContent).toBe('Saved: Puck. Applies on the next Connect.'));
+    await waitFor(() => expect(voiceStatus.textContent).toBe('Saved: Puck. Applies on the next Start.'));
     expect(api.calls).toEqual([['voice', 'Puck']]);
     await user.selectOptions(voice, '');
-    await waitFor(() => expect(voiceStatus.textContent).toBe('Saved: default voice. Applies on the next Connect.'));
+    await waitFor(() => expect(voiceStatus.textContent).toBe('Saved: default voice. Applies on the next Start.'));
     expect(api.calls.at(-1)).toEqual(['voice', null]);
     expect(voice.value).toBe('');
   });
@@ -149,13 +149,13 @@ describe('SettingsPane', () => {
     const { prompt, save, promptStatus, user } = await mount(api);
     await user.type(prompt, '  Be brief.  ');
     await user.click(save);
-    await waitFor(() => expect(promptStatus.textContent).toBe('Saved. Applies on the next Connect.'));
+    await waitFor(() => expect(promptStatus.textContent).toBe('Saved. Applies on the next Start.'));
     expect(api.calls).toEqual([['prompt', '  Be brief.  ']]);
     expect(prompt.value).toBe('Be brief.');
     await user.clear(prompt);
     await user.type(prompt, '   ');
     await user.click(save);
-    await waitFor(() => expect(promptStatus.textContent).toBe('Cleared. Applies on the next Connect.'));
+    await waitFor(() => expect(promptStatus.textContent).toBe('Cleared. Applies on the next Start.'));
     expect(prompt.value).toBe('');
     expect(promptStatus.getAttribute('role')).toBe('status');
   });
@@ -203,7 +203,7 @@ describe('SettingsPane', () => {
     const outside = [...root.children].filter((c) => c.getAttribute('role') !== 'group');
     expect(outside).toHaveLength(1);
     expect(outside[0].tagName).toBe('P');
-    expect(outside[0].textContent).toBe("Voice and instructions are used from the next Connect, and can't be changed while connected.");
+    expect(outside[0].textContent).toBe("Voice and instructions are used from the next Start, and can't be changed while a session runs.");
     expect(root.lastElementChild).toBe(outside[0]);
   });
 

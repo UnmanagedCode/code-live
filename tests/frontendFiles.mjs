@@ -38,3 +38,6 @@ export const headAssets = (html) => headTags(html)
 
 // The page is served only at /plugins/<id>/, so its links to the host climb two levels to the host root.
 export const HOST_URLS = ['../../pluginBridge.js', '../../pluginTheme.css'];
+
+// The page's only live connection is the backend's api/live; these name Gemini's endpoint or a token for it.
+export const GEMINI_NAMES = /generativelanguage|BidiGenerateContent|access_token|auth_tokens|api\/token/;

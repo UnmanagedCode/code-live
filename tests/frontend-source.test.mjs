@@ -6,12 +6,13 @@
 // hidden). index.html loads the bridge first, then the host theme, then
 // theme-init.js, with no inline code, and every reference it makes exists.
 // No code creates a <style> element. main.tsx builds the one controller once,
-// at module level before createRoot, never inside the rendered tree.
+// at module level before createRoot, never inside the rendered tree. The page
+// names no Gemini URL, token field or token route: Gemini is the backend's.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import { FRONTEND, sourceFiles, headAssets, HOST_URLS } from './frontendFiles.mjs';
+import { FRONTEND, sourceFiles, headAssets, HOST_URLS, GEMINI_NAMES } from './frontendFiles.mjs';
 
 const files = sourceFiles();
 const code = files.filter(([n]) => /\.(ts|tsx|js)$/.test(n));
@@ -28,7 +29,7 @@ function assertPattern(re, bad, good) {
 test('the scan sees the page code', () => {
   const names = files.map(([n]) => n);
   for (const n of ['index.html', 'public/theme-init.js', 'public/mic-worklet.js', 'src/main.tsx', 'src/App.tsx', 'src/components/Transcript.tsx',
-    'src/components/SettingsPane.tsx', 'src/lib/controller.js', 'src/lib/announcements.js', 'src/lib/liveSession.js']) {
+    'src/components/SettingsPane.tsx', 'src/lib/controller.js', 'src/lib/announcements.js', 'src/lib/liveChannel.js']) {
     assert.ok(names.includes(n), n);
   }
 });
@@ -74,6 +75,11 @@ test('main.tsx builds exactly one controller, at module level, before createRoot
   assert.equal(main.slice(root).includes('createAppController'), false, 'not inside the rendered tree');
   assert.match(main.slice(root), new RegExp(`<App controller=\\{${decl[1]}\\} />`), 'the tree receives that one controller');
   for (const [n, src] of srcCode) if (n !== 'src/main.tsx') assert.equal(/createAppController\(/.test(src.replace(/export function createAppController\(/, '')), false, `${n} builds a controller`);
+});
+
+test('the page has no Gemini URL, token or API path', () => {
+  assertPattern(GEMINI_NAMES, ['wss://generativelanguage.googleapis.com/ws', 'BidiGenerateContentConstrained', '?access_token=', 'v1alpha/auth_tokens', "fetch('api/token')"], ['api/live', 'api/settings', 'token bucket']);
+  for (const [n, src] of [...code, ['index.html', html]]) assert.equal(GEMINI_NAMES.test(src), false, `${n}: ${src.match(GEMINI_NAMES)?.[0]}`);
 });
 
 test('no root-relative URL in the page code', () => {
