@@ -118,7 +118,7 @@ export function SettingsPane({ settings, locked, open, onOpenChange, keyInputRef
           <StatusLine id="settings-prompt-status" status={s.promptStatus} />
         </div>
 
-        <p className={HINT}>Voice and instructions are used from the next Connect, and can't be changed while connected.</p>
+        <p className={HINT}>Voice and instructions are used from the next Start, and can't be changed while a session runs.</p>
       </div>
     </details>
   );

@@ -12,7 +12,7 @@ import { SettingsPane } from '@/components/SettingsPane';
 export type AppController = ReturnType<typeof createAppController>;
 
 export function App({ controller }: { controller: AppController }) {
-  const state = useStore(controller.store, (s) => s.state);
+  const session = useStore(controller.store, (s) => s.session);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const keyInput = useRef<HTMLInputElement>(null);
 
@@ -30,7 +30,7 @@ export function App({ controller }: { controller: AppController }) {
       <Transcript transcript={controller.transcript} />
       <SettingsPane
         settings={controller.settings}
-        locked={settingsLocked(state)}
+        locked={settingsLocked(session)}
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
         keyInputRef={keyInput}

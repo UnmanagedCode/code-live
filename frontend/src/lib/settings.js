@@ -1,10 +1,10 @@
 // Settings state and actions: the Gemini API key, the Gemini voice and the
 // custom instructions. The key is sent once and never read back; only its
 // last four characters are ever shown. Voice and instructions apply from the
-// next Connect, so the page locks them while a session runs.
+// next Start, so the page locks them while a session runs.
 import { createStore } from './store.js';
 
-const NEXT_CONNECT = 'Applies on the next Connect.';
+const NEXT_CONNECT = 'Applies on the next Start.';
 
 /** @typedef {{ text: string, error: boolean }} Status */
 

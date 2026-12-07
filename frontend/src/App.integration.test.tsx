@@ -1,16 +1,19 @@
-// Pins: the real page (App over the real controller) wires the mic pause end to end. A
-// session `mic`/`state` event re-renders the Pause button and pill, and while
-// paused the capture handler discards frames, so no audio captured during a
-// pause (nor the partial chunk before it) is sent after Resume. It also pins
-// the mic lifecycle: at most one capture per session however start, resume and
-// stop interleave with the pending getUserMedia / worklet load, and every
-// capture a stop or failure leaves behind is released. It also pins the single
-// Connect / Disconnect button and the new-session divider. It also pins the
-// voice and custom-instructions controls: locked while a session runs, and what
-// they save reaches the next token's setup.
-// It drives the real backend, fake Gemini and fake host; the browser's network,
-// audio and microphone are injected into the controller. A click commits its
-// render before the next line (flushSync), as a browser does before it paints.
+// Pins the real page (App over the real controller) against the real backend,
+// its live hub, fake Gemini and fake host: every socket the page opens is the
+// same-origin api/live; a session started from the page carries mic PCM to
+// Gemini, plays model audio, and shows transcripts and tool calls; a second
+// page mirrors the session with its history and can take it over after
+// confirming, which silences the first. It also pins the mic pause end to end
+// (the button and pill follow the session's pause; frames captured while
+// paused, and the partial chunk before it, are never sent), the mic lifecycle
+// (at most one capture per session however start, resume and stop interleave
+// with a pending getUserMedia or worklet load, and every capture a stop or
+// failure leaves behind is released), the single primary button, the
+// new-session divider, and the voice and instructions controls: locked while a
+// session exists, and what they save reaches the next minted setup.
+// The browser's audio and microphone are injected into the controller. A click
+// commits its render before the next line (flushSync), as a browser does
+// before it paints.
 import { test, beforeAll as before, afterAll as after, afterEach, onTestFinished } from 'vitest';
 import assert from 'node:assert/strict';
 import { StrictMode } from 'react';
@@ -19,7 +22,8 @@ import { flushSync } from 'react-dom';
 import WebSocket from 'ws';
 import { App } from './App';
 import { createAppController } from './lib/controller.js';
-import { base64ToPcm16 } from './lib/audio.js';
+import { liveUrl } from './lib/liveChannel.js';
+import { START_WINDOW_MS } from '../../src/liveHub.js';
 import { startFakeGemini } from '../../tests/fakes/fakeGemini.mjs';
 import * as fakeHost from '../../tests/fakes/fakeHost.mjs';
 import * as helpers from '../../tests/helpers.mjs';
@@ -35,20 +39,22 @@ type Deferred<T> = { promise: Promise<T>; resolve: (v?: any) => void; reject: (e
 
 const nodes: any[] = []; // AudioWorkletNode stubs, one per capture built
 const streams: any[] = []; // fake MediaStreams handed out by the default getUserMedia
-const settleOnTeardown: { d: Deferred<any>; fallback?: () => unknown }[] = []; // deferreds a test left pending, with the value to settle them with
+const played: any[] = []; // buffer sources the players started
+const opened: string[] = []; // the URL of every WebSocket a page opened
+const dialed: WebSocket[] = []; // those sockets, in order
+const settleOnTeardown: { d: Deferred<any>; fallback?: () => unknown }[] = [];
 const defaultGum = async () => fakeStream();
 const defaultLoadModule = async () => {};
 let gum: (c?: unknown) => Promise<unknown> = defaultGum;
 let loadModule: () => Promise<unknown> = defaultLoadModule;
 let gumCalls = 0;
 let moduleCalls = 0;
-let tokenGate: Promise<unknown> | null = null; // a promise api/token waits on, set by holdTokenMint
+let clockShift = 0; // the hub's clock moves one start window per test, so its start limit never binds across tests
 let gemini: any;
 let host: any;
 let app: any;
 let root: Root;
 const $ = (id: string) => document.getElementById(id) as any;
-// Clicks and commits the render the click caused.
 const click = (el: HTMLElement) => flushSync(() => el.click());
 
 function fakeStream(): FakeStream {
@@ -66,26 +72,39 @@ function deferred<T = unknown>(fallback?: () => T): Deferred<T> {
   return d;
 }
 
-// The browser the controller runs against: the network over node:http to the
-// real backend, the ws package for the Gemini socket, and audio/mic stubs.
-function browserEnv(baseUrl: string) {
+// A browser's WebSocket, recording the URL each page dials.
+class RecordingWebSocket extends WebSocket {
+  constructor(url: string) {
+    super(url);
+    opened.push(String(url));
+    dialed.push(this);
+  }
+}
+
+// The browser a page runs against: fetch over node:http to the real backend,
+// the ws package as its WebSocket, and audio/mic stubs.
+function browserEnv(baseUrl: string, extra = {}) {
   return {
-    fetchImpl: (async (u: string, o: any) => {
-      if (u === 'api/token' && tokenGate) {
-        // A real fetch rejects when its signal aborts.
-        const aborted = new Promise((_, reject) => o?.signal?.addEventListener('abort', () => reject(o.signal.reason)));
-        await Promise.race([tokenGate, aborted]);
-      }
-      return nodeFetch(new URL(u, baseUrl + '/'), o);
-    }) as unknown as typeof fetch,
-    WebSocketImpl: WebSocket,
+    fetchImpl: ((u: string, o: any) => nodeFetch(new URL(u, baseUrl + '/'), o)) as unknown as typeof fetch,
+    WebSocketImpl: RecordingWebSocket,
+    liveUrl: liveUrl(baseUrl + '/'),
     EventSourceImpl: class { addEventListener() {} },
     AudioContextImpl: class {
       sampleRate = RATE;
       currentTime = 0;
+      destination = {};
       audioWorklet = { addModule: () => { moduleCalls++; return loadModule(); } };
       resume = async () => {};
       createMediaStreamSource = () => ({ connect() {}, disconnect() {} });
+      createBuffer(channels: number, length: number, rate: number) {
+        const data = new Float32Array(length);
+        return { channels, length, rate, duration: length / rate, getChannelData: () => data };
+      }
+      createBufferSource() {
+        const src = { buffer: null, stopped: false, onended: null, connect() {}, start() {}, stop() { this.stopped = true; } };
+        played.push(src);
+        return src;
+      }
     },
     AudioWorkletNodeImpl: class {
       port = {};
@@ -95,13 +114,14 @@ function browserEnv(baseUrl: string) {
       disconnect() { this.disconnected = true; }
     },
     mediaDevices: { getUserMedia: (c: unknown) => { gumCalls++; return gum(c); } },
+    ...extra,
   };
 }
 
 before(async () => {
   gemini = await startFakeGemini();
   host = await startFakeHost({ instances: [CONDUCTOR_A] });
-  app = await startApp({ gemini, host, fetchImpl: nodeFetch });
+  app = await startApp({ gemini, host, fetchImpl: nodeFetch, live: { now: () => Date.now() + clockShift } });
   await app.deps.keyStore.set(SENTINEL_KEY);
   const controller = createAppController(browserEnv(app.url));
   const container = document.createElement('div');
@@ -110,18 +130,18 @@ before(async () => {
   flushSync(() => root.render(<StrictMode><App controller={controller} /></StrictMode>));
   await waitFor(() => $('model').options.length > 0, { what: 'model options' });
   await waitFor(() => $('settings-voice').options.length > 1, { what: 'voice options' });
+  await waitFor(() => !$('primary').disabled, { what: 'the live socket open' });
 });
 
-// Disconnect is session.disconnect(), so this also leaves every test's pause cleared.
-// Then no start is left pending: settle what a test abandoned and let it finish.
+// Every test ends with no session: stop what it left running and settle what it abandoned.
 afterEach(async () => {
-  if ($('connect').textContent === 'Disconnect') click($('connect'));
   gemini.setConnectMode('ok');
   gemini.setMintFailure(null);
-  tokenGate = null;
+  if ($('primary').dataset.action === 'stop') await hangUp();
   gum = defaultGum;
   loadModule = defaultLoadModule;
   for (const { d, fallback } of settleOnTeardown.splice(0)) d.resolve(fallback?.());
+  clockShift += START_WINDOW_MS;
   await new Promise<void>((r) => setImmediate(r));
 });
 
@@ -132,42 +152,33 @@ after(async () => {
   await gemini.close();
 });
 
-// Clicks the button, which must read Disconnect.
-function hangUp() {
-  assert.equal($('connect').textContent, 'Disconnect');
-  click($('connect'));
+// Clicks Stop and resolves once the session has ended.
+async function hangUp() {
+  assert.equal($('primary').textContent, 'Stop');
+  click($('primary'));
+  await waitFor(() => $('primary').dataset.action === 'start', { what: 'session ended' });
 }
 
-// Makes api/token wait until the returned `release` is called.
-function holdTokenMint() {
-  const d = deferred();
-  tokenGate = d.promise;
-  return () => { tokenGate = null; d.resolve(); };
-}
-
-// Clicks Connect and resolves with the live Gemini socket and the mic's worklet node.
-async function connectLive() {
-  const sockets = gemini.sessions.length;
-  const mics = nodes.length;
-  assert.equal($('connect').textContent, 'Connect');
-  click($('connect'));
-  await waitFor(() => $('state').textContent === 'live', { what: 'state live' });
-  await waitFor(() => nodes.length > mics && nodes.at(-1).port.onmessage, { what: 'mic started' });
-  return { socket: await gemini.session(sockets), node: nodes.at(-1) };
-}
-
-// Clicks Connect and resolves with the Gemini socket once the state is live,
+// Clicks Start and resolves with the Gemini socket once the session is live,
 // without waiting for a mic (its getUserMedia may be held open by the test).
 async function connectPending() {
   const sockets = gemini.sessions.length;
-  assert.equal($('connect').textContent, 'Connect');
-  click($('connect'));
+  assert.equal($('primary').textContent, 'Start');
+  click($('primary'));
   await waitFor(() => $('state').textContent === 'live', { what: 'state live' });
   return gemini.session(sockets);
 }
 
+// Clicks Start and resolves with the live Gemini socket and the mic's worklet node.
+async function connectLive() {
+  const mics = nodes.length;
+  const socket = await connectPending();
+  await waitFor(() => nodes.length > mics && nodes.at(-1).port.onmessage, { what: 'mic started' });
+  return { socket, node: nodes.at(-1) };
+}
+
 // Makes Gemini hand the session over (handle, then goAway) and resolves with the
-// resumed socket once the page is live again.
+// resumed socket once the session is live again.
 async function resume(socket: any) {
   const next = gemini.sessions.length;
   socket.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
@@ -179,47 +190,145 @@ async function resume(socket: any) {
 
 const mints = () => gemini.requests.filter((r: any) => r.url === '/v1beta/auth_tokens').length;
 const dividers = () => $('transcript').querySelectorAll('[data-kind="divider"]');
-const transcriptHas = (text: string) => $('transcript').textContent.includes(text);
+const transcriptHas = (text: string, el = $('transcript')) => el.textContent.includes(text);
 const startedAfter = (mics: number) => waitFor(() => nodes.length > mics && nodes.at(-1).port.onmessage, { what: 'mic started' });
-
 const frame = (n: number, value: number) => ({ data: new Float32Array(n).fill(value) });
-const audioChunks = (socket: any): number[][] => socket.messages.filter((m: any) => m.realtimeInput?.audio).map((m: any) => [...base64ToPcm16(m.realtimeInput.audio.data)]);
+const pcm = (b64: string) => { const b = Buffer.from(b64, 'base64'); return [...new Int16Array(b.buffer, b.byteOffset, b.byteLength / 2)]; };
+const audioChunks = (socket: any): number[][] => socket.messages.filter((m: any) => m.realtimeInput?.audio).map((m: any) => pcm(m.realtimeInput.audio.data));
+const modelAudio = (socket: any) => socket.send({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: Buffer.alloc(4800).toString('base64') } }] } } });
+const waitPaused = (paused: boolean) => waitFor(() => $('pause').getAttribute('aria-pressed') === String(paused), { what: `pause ${paused}` });
 
-test('the button and pill follow the session: state enables it, mic events toggle it', async () => {
-  // Counterfactuals: dropping micControl.render() from onEvent's state branch leaves
-  // the button disabled when live; dropping the `mic` branch leaves label,
-  // aria-pressed and the pill unchanged after a click (the event would fall
-  // through to sessionView.handle, a silent no-op).
-  assert.equal($('pause').disabled, true);
+// A second page on its own controller and root, which never redials once closed.
+async function secondPage() {
+  const first = dialed.length;
+  const controller = createAppController(browserEnv(app.url, { channelTimers: { setTimeout() {}, clearTimeout() {} } }));
+  const sock = dialed[first];
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root2 = createRoot(container);
+  flushSync(() => root2.render(<App controller={controller} />));
+  const q = (id: string) => container.querySelector(`#${id}`) as any;
+  await waitFor(() => q('primary') && !q('primary').disabled, { what: 'second page open' });
+  const close = async () => {
+    root2.unmount();
+    container.remove();
+    const closed = new Promise((r) => sock.once('close', r));
+    sock.close();
+    await closed;
+  };
+  return { controller, q, close };
+}
+
+test('every socket the page opens is same-origin api/live', async () => {
+  const { socket, node } = await connectLive();
+  for (let i = 0; i < 3; i++) node.port.onmessage(frame(700, 0.125));
+  await waitFor(() => audioChunks(socket).length === 1, { what: 'audio reached Gemini' });
+  modelAudio(socket);
+  await hangUp();
+  const page = new URL(app.url);
+  assert.ok(opened.length >= 1);
+  for (const u of opened) {
+    const url = new URL(u);
+    assert.deepEqual([url.protocol, url.host, url.pathname, url.search], ['ws:', page.host, '/api/live', ''], u);
+  }
+});
+
+test('Start from the page: mic PCM reaches Gemini as realtimeInput, model audio plays, transcript, tool call and approval show', async () => {
+  const { socket, node } = await connectLive();
+  for (let i = 0; i < 3; i++) node.port.onmessage(frame(700, 0.125));
+  await waitFor(() => audioChunks(socket).length === 1, { what: 'audio reached Gemini' });
+  assert.equal(audioChunks(socket)[0].length, 2100, 'the three frames that filled the first 100 ms chunk');
+  assert.ok(audioChunks(socket)[0].every((x) => x === 4096), 'the samples the mic captured');
+
+  const before = played.length;
+  modelAudio(socket);
+  await waitFor(() => played.length === before + 1, { what: 'model audio played' });
+
+  socket.send({ serverContent: { inputTranscription: { text: 'what is running' } } });
+  socket.send({ serverContent: { outputTranscription: { text: 'Let me check.' } } });
+  socket.send({ toolCall: { functionCalls: [{ id: 'c1', name: 'list_conductor_sessions', args: {} }] } });
+  await socket.next((m: any) => m.toolResponse);
+  socket.send({ toolCall: { functionCalls: [{ id: 'c2', name: 'approve_conductor_plan', args: { session: 'cond-a', confirmed: true } }] } });
+  await socket.next((m: any) => m.toolResponse);
+  await waitFor(() => $('transcript').querySelectorAll('[data-kind="tool_result"]').length === 2, { what: 'tool results shown' });
+  const shown = [...$('transcript').querySelectorAll('[data-kind]')].map((e: any) => e.dataset.kind);
+  for (const kind of ['you', 'gemini', 'tool_call', 'tool_result']) assert.ok(shown.includes(kind), kind);
+  assert.ok(transcriptHas('what is running') && transcriptHas('Let me check.'));
+  assert.ok(transcriptHas('Tool call · list_conductor_sessions') && transcriptHas('Alpha plan'));
+  assert.ok(transcriptHas('Tool call · approve_conductor_plan') && transcriptHas('Tool result · approve_conductor_plan'));
+});
+
+test("a second page shows the first page's session live and its history", async () => {
+  const { socket } = await connectLive();
+  socket.send({ serverContent: { outputTranscription: { text: 'said before the second page' }, turnComplete: true } });
+  await waitFor(() => transcriptHas('said before the second page'), { what: 'history on the first page' });
+  const p2 = await secondPage();
+  onTestFinished(p2.close);
+  await waitFor(() => p2.q('state').textContent === 'live', { what: 'second page live' });
+  assert.equal(p2.q('role').textContent, 'Viewing');
+  assert.equal(p2.q('primary').textContent, 'Take over');
+  assert.equal(p2.q('pause'), null);
+  assert.equal(p2.q('model').disabled, true);
+  await waitFor(() => transcriptHas('said before the second page', p2.q('transcript')), { what: 'catch-up' });
+  socket.send({ serverContent: { outputTranscription: { text: 'said after it joined' } } });
+  await waitFor(() => transcriptHas('said after it joined', p2.q('transcript')) && transcriptHas('said after it joined'), { what: 'mirrored' });
+  const before = played.length;
+  modelAudio(socket);
+  await waitFor(() => played.length === before + 1, { what: 'the controller plays' });
+  await new Promise<void>((r) => setTimeout(r, 20));
+  assert.equal(played.length, before + 1, 'the viewer plays nothing');
+});
+
+test('a second page takes over after confirming; the first page turns viewer and goes silent', async () => {
+  const { socket, node } = await connectLive();
+  const mintsBefore = mints();
+  const sockets = gemini.sessions.length;
+  const p2 = await secondPage();
+  onTestFinished(p2.close);
+  await waitFor(() => p2.q('primary').textContent === 'Take over', { what: 'Take over offered' });
+  click(p2.q('primary'));
+  const dialog = p2.q('takeover-confirm');
+  assert.equal(dialog.getAttribute('role'), 'alertdialog');
+  click(p2.q('takeover-yes'));
+  await waitFor(() => p2.q('role').textContent === 'Controlling', { what: 'second page controls' });
+  await waitFor(() => $('role').textContent === 'Viewing', { what: 'first page views' });
+  assert.equal(streams.at(-2)?.tracks[0].stopped ?? true, true);
+  assert.equal(node.port.onmessage, null, "the first page's mic is released");
+  assert.ok(transcriptHas('Another device took control. You are viewing.'));
+  assert.deepEqual([mints(), gemini.sessions.length], [mintsBefore, sockets], 'the same Gemini session continues');
+  assert.equal($('primary').textContent, 'Take over');
+  await waitFor(() => p2.q('pause') !== null, { what: 'Pause on the new controller' });
+  click(p2.q('primary'));
+  await waitFor(() => $('primary').dataset.action === 'start' && p2.q('primary').dataset.action === 'start', { what: 'ended on both pages' });
+  modelAudio(socket);
+});
+
+test('the Pause button and pill follow the session pause', async () => {
+  assert.equal($('pause'), null, 'no Pause without a session');
   assert.equal($('mic').hidden, true);
   await connectLive();
   assert.equal($('pause').disabled, false);
   assert.equal($('pause').textContent, 'Pause mic');
 
   click($('pause'));
+  await waitPaused(true);
   assert.equal($('pause').textContent, 'Resume mic');
-  assert.equal($('pause').getAttribute('aria-pressed'), 'true');
   assert.equal($('mic').hidden, false);
 
   click($('pause'));
+  await waitPaused(false);
   assert.equal($('pause').textContent, 'Pause mic');
-  assert.equal($('pause').getAttribute('aria-pressed'), 'false');
   assert.equal($('mic').hidden, true);
 
   click($('pause'));
-  hangUp();
-  assert.equal($('pause').disabled, true);
-  assert.equal($('pause').textContent, 'Pause mic', 'Disconnect clears the pause');
-  assert.equal($('mic').hidden, true);
+  await waitPaused(true);
+  await hangUp();
+  assert.equal($('pause'), null);
+  assert.equal($('mic').hidden, true, 'the session ending clears the pause');
 });
 
 test('while paused the capture handler discards frames, including the partial chunk before the pause', async () => {
   // 100 ms at 16 kHz is 1600 samples; frames of 700 need three pushes per chunk.
-  // Counterfactuals: an unconditional chunker.push makes the paused frame count
-  // toward the first chunk after Resume; a handler that drops paused frames
-  // without clear() leaves the pre-pause partial in the buffer. Either way that
-  // chunk would carry the 0.5 / -0.5 samples checked below. sendAudio's own
-  // paused gate cannot catch either: the chunk is assembled after Resume.
   const { socket, node } = await connectLive();
   const feed = (n: number, v: number) => node.port.onmessage(frame(n, v));
 
@@ -229,8 +338,10 @@ test('while paused the capture handler discards frames, including the partial ch
   feed(700, 0.5); // partial chunk held when the pause starts
   click($('pause'));
   await socket.next((m: any) => m.realtimeInput?.audioStreamEnd);
+  await waitPaused(true);
   feed(700, -0.5); // captured while paused
   click($('pause'));
+  await waitPaused(false);
   feed(700, 0.25); feed(700, 0.25); feed(700, 0.25);
 
   await waitFor(() => audioChunks(socket).length === 2, { what: 'chunk after resume' });
@@ -240,10 +351,7 @@ test('while paused the capture handler discards frames, including the partial ch
   assert.equal(socket.messages.filter((m: any) => m.realtimeInput?.audioStreamEnd).length, 1);
 });
 
-test('a resume while getUserMedia is pending starts no second capture', async () => {
-  // Pins: at most one getUserMedia and one worklet node per session. Counterfactual:
-  // without claiming the mic before the first await, the `live` the resume emits
-  // finds no mic yet and starts a second capture, so every frame is sent twice.
+test('a Gemini resume while getUserMedia is pending starts no second capture', async () => {
   const d = deferred(fakeStream);
   gum = () => d.promise;
   const gums = gumCalls;
@@ -257,20 +365,17 @@ test('a resume while getUserMedia is pending starts no second capture', async ()
   assert.equal(nodes.length - mics, 1);
   for (const node of nodes.slice(mics)) for (let i = 0; i < 3; i++) node.port.onmessage(frame(700, 0.125));
   await waitFor(() => audioChunks(s1).length >= 1, { what: 'audio chunk' });
+  await new Promise<void>((r) => setTimeout(r, 20));
   assert.equal(audioChunks(s1).length, 1);
 });
 
-test('disconnect while getUserMedia is pending releases the capture once it resolves, and the next connect starts a fresh one', async () => {
-  // Pins: a stop that lands mid-start leaks nothing, builds no node, and does not
-  // wedge later starts. Counterfactual: if the abandoned start still adopts its
-  // capture, the track stays live on an idle page and the next Connect finds a
-  // mic and starts none.
+test('Stop while getUserMedia is pending releases the capture once it resolves, and the next Start starts a fresh one', async () => {
   const d = deferred(fakeStream);
   gum = () => d.promise;
   const mics = nodes.length;
   const before = streams.length;
   await connectPending();
-  hangUp();
+  await hangUp();
 
   d.resolve(fakeStream());
   await waitFor(() => streams.length > before && streams.at(-1).tracks[0].stopped, { what: 'abandoned track stopped' });
@@ -281,10 +386,7 @@ test('disconnect while getUserMedia is pending releases the capture once it reso
   assert.equal(nodes.length - mics, 1);
 });
 
-test('disconnect while the worklet module loads stops the track once it resolves', async () => {
-  // Pins: a stop landing between getUserMedia and the node build releases the
-  // stream and the start builds no node. Counterfactual: a start that ignores the
-  // stop keeps the track live and builds a node on an idle page.
+test('Stop while the worklet module loads stops the track once it resolves', async () => {
   const d = deferred();
   loadModule = () => d.promise;
   const mics = nodes.length;
@@ -292,56 +394,45 @@ test('disconnect while the worklet module loads stops the track once it resolves
   const before = streams.length;
   await connectPending();
   await waitFor(() => moduleCalls > modules, { what: 'worklet load started' });
-  hangUp();
+  await hangUp();
 
   d.resolve();
   await waitFor(() => streams.length > before && streams.at(-1).tracks[0].stopped, { what: 'track stopped' });
   assert.equal(nodes.length - mics, 0, 'the abandoned start builds no node');
 });
 
-test('disconnect while the worklet module never loads stops the track without waiting for it', async () => {
-  // Pins: once Disconnect runs, every track a start already acquired is stopped
-  // at once, whether or not that start ever settles. Counterfactual: a stop that
-  // can only release a finished capture leaves the microphone indicator on for as
-  // long as the load stays pending.
+test('the session ending while the worklet module never loads stops the track without waiting for it', async () => {
   loadModule = () => new Promise(() => {});
   const modules = moduleCalls;
   const before = streams.length;
   await connectPending();
   await waitFor(() => moduleCalls > modules, { what: 'worklet load started' });
   assert.equal(streams.length - before, 1);
-  hangUp();
+  await hangUp();
   assert.equal(streams.at(-1).tracks[0].stopped, true);
 });
 
-test('disconnect stops a completed capture: the track is stopped and the node released', async () => {
-  // Pins: Disconnect releases a finished capture in full. Counterfactual: a release
-  // that keeps the node's message handler or leaves it connected lets the next
-  // Connect's capture run alongside it, sending every frame twice.
+test('Stop releases a completed capture: the track is stopped and the node released', async () => {
   const { node } = await connectLive();
-  hangUp();
+  await hangUp();
   assert.equal(streams.at(-1).tracks[0].stopped, true);
   assert.equal(node.port.onmessage, null);
   assert.equal(node.disconnected, true);
 });
 
 test('a start abandoned while getUserMedia is pending stops its track even if the worklet never loads', async () => {
-  // Pins: the staleness check right after getUserMedia. Counterfactual: without it
-  // the start goes on to await a load that never settles, holding the track live.
   const d = deferred(fakeStream);
   gum = () => d.promise;
   loadModule = () => new Promise(() => {});
   const before = streams.length;
   await connectPending();
-  hangUp();
+  await hangUp();
 
   d.resolve(fakeStream());
   await waitFor(() => streams.length > before && streams.at(-1).tracks[0].stopped, { what: 'abandoned track stopped' });
 });
 
-test('a rejected getUserMedia reports the error and the next live starts the mic', async () => {
-  // Pins: a refused microphone is reported and does not wedge later starts.
-  // Counterfactual: a claim that survives the rejection blocks the resume's start.
+test('a rejected getUserMedia reports the error and the next state starts the mic', async () => {
   gum = () => Promise.reject(new Error('Permission denied'));
   const mics = nodes.length;
   const s0 = await connectPending();
@@ -353,8 +444,6 @@ test('a rejected getUserMedia reports the error and the next live starts the mic
 });
 
 test('a failed worklet load stops the stream and does not wedge', async () => {
-  // Pins: tracks are stopped on any failure after getUserMedia resolved.
-  // Counterfactual: without the cleanup the microphone stays open after the error.
   loadModule = () => Promise.reject(new Error('module failed'));
   const mics = nodes.length;
   const before = streams.length;
@@ -369,11 +458,6 @@ test('a failed worklet load stops the stream and does not wedge', async () => {
 });
 
 test("a stale start's rejection does not clear the current one", async () => {
-  // Pins: a rejected start clears the claim only if it is still the current one.
-  // A regression guard for the `mic === claim` check, not failing-state evidence:
-  // it also passes on the code before the claim existed. Counterfactual: an
-  // unconditional clear on rejection lets A's late failure erase B's claim, so
-  // the resume starts a third capture.
   const a = deferred();
   const b = deferred(fakeStream);
   const queue = [a, b];
@@ -381,7 +465,7 @@ test("a stale start's rejection does not clear the current one", async () => {
   const gums = gumCalls;
   const mics = nodes.length;
   await connectPending();
-  hangUp();
+  await hangUp();
   const s1 = await connectPending();
 
   a.reject(new Error('A denied'));
@@ -396,20 +480,20 @@ test("a stale start's rejection does not clear the current one", async () => {
 });
 
 test('a pause during a pending start holds once the capture starts', async () => {
-  // Pins: pause behavior is unchanged mid-start. Counterfactual: a capture that
-  // starts unpaused after a pause would send what it hears while the session is paused.
   const d = deferred(fakeStream);
   gum = () => d.promise;
   const mics = nodes.length;
   const socket = await connectPending();
   click($('pause'));
   await socket.next((m: any) => m.realtimeInput?.audioStreamEnd);
+  await waitPaused(true);
 
   d.resolve(fakeStream());
   await startedAfter(mics);
   const feed = (n: number, v: number) => nodes.at(-1).port.onmessage(frame(n, v));
   feed(700, 0.5); feed(700, 0.5); feed(700, 0.5); // captured while paused
   click($('pause'));
+  await waitPaused(false);
   feed(700, 0.25); feed(700, 0.25); feed(700, 0.25);
 
   await waitFor(() => audioChunks(socket).length >= 1, { what: 'chunk after resume' });
@@ -418,97 +502,79 @@ test('a pause during a pending start holds once the capture starts', async () =>
   assert.equal(socket.messages.filter((m: any) => m.realtimeInput?.audioStreamEnd).length, 1);
 });
 
-test('one button walks Connect → Connecting... → Disconnect → Connect', async () => {
-  // Pins: the button's label, state, disabled and aria-busy follow the session
-  // through idle, connecting, live and back to idle, and it is the only connect control.
-  const release = holdTokenMint();
-  click($('connect'));
-  await waitFor(() => $('connect').textContent === 'Connecting...', { what: 'Connecting...' });
-  assert.equal($('connect').disabled, true);
-  assert.equal($('connect').getAttribute('aria-busy'), 'true');
+test('one button walks Start → Starting… → Stop (starting, then live) → Start', async () => {
+  gemini.setConnectMode('silent'); // Gemini never completes setup until the test sends it
+  const sockets = gemini.sessions.length;
+  click($('primary'));
+  assert.equal($('primary').textContent, 'Starting…');
+  assert.equal($('primary').disabled, true);
+  assert.equal($('primary').getAttribute('aria-busy'), 'true');
 
-  release();
+  await waitFor(() => $('state').textContent === 'starting', { what: 'state starting' });
+  assert.deepEqual([$('primary').textContent, $('primary').disabled, $('primary').dataset.action], ['Stop', false, 'stop']);
+  (await gemini.session(sockets)).send({ setupComplete: {} });
   await waitFor(() => $('state').textContent === 'live', { what: 'state live' });
-  assert.equal($('connect').textContent, 'Disconnect');
-  assert.equal($('connect').dataset.state, 'live');
-  assert.equal($('connect').disabled, false);
-  assert.equal($('connect').getAttribute('aria-busy'), 'false');
-  assert.equal($('disconnect'), null);
-  const connectButtons = [...document.querySelectorAll('button')].filter((b) => /connect/i.test(b.textContent!));
-  assert.equal(connectButtons.length, 1);
+  assert.equal($('primary').textContent, 'Stop');
+  assert.equal($('primary').getAttribute('aria-busy'), 'false');
+  assert.equal([...document.querySelectorAll('button')].filter((b) => /^(Start|Stop)/.test(b.textContent!)).length, 1);
 
-  hangUp();
-  assert.equal($('connect').textContent, 'Connect');
-  assert.equal($('connect').dataset.state, 'idle');
+  await hangUp();
+  assert.equal($('primary').textContent, 'Start');
+  assert.equal($('state').textContent, 'idle');
 });
 
-test('clicks while connecting open no second connection', async () => {
-  // Pins: however many times the button is clicked before or during connecting,
-  // one attempt makes one token mint and one Gemini socket.
+test('clicks while starting open no second session', async () => {
   const mintsBefore = mints();
   const socketsBefore = gemini.sessions.length;
-  const release = holdTokenMint();
-  click($('connect'));
-  click($('connect')); // lands in the audioCtx.resume() gap, while the state is still idle
-  await waitFor(() => $('connect').textContent === 'Connecting...', { what: 'Connecting...' });
-  click($('connect'));
-  click($('connect'));
-
-  release();
+  gemini.setConnectMode('silent');
+  click($('primary'));
+  click($('primary'));
+  await waitFor(() => $('state').textContent === 'starting', { what: 'state starting' });
+  (await gemini.session(socketsBefore)).send({ setupComplete: {} });
   await waitFor(() => $('state').textContent === 'live', { what: 'state live' });
-  await new Promise<void>((r) => setImmediate(r));
+  await new Promise<void>((r) => setTimeout(r, 20));
   assert.equal(mints() - mintsBefore, 1);
   assert.equal(gemini.sessions.length - socketsBefore, 1);
 });
 
-test('a failed connect returns the button to Connect and adds no divider', async () => {
-  // Pins: connecting -> error leaves an enabled Connect button, reports the error,
-  // adds no new-session marker, and does not wedge the next connect.
+test("a failed start reports the error, returns the button to Start and adds only its own session's divider", async () => {
   const before = dividers().length;
   gemini.setConnectMode('reject');
-  const release = holdTokenMint();
-  click($('connect'));
-  await waitFor(() => $('connect').textContent === 'Connecting...', { what: 'Connecting...' });
-  release();
-
+  click($('primary'));
   await waitFor(() => $('state').textContent === 'error', { what: 'state error' });
-  assert.equal($('connect').textContent, 'Connect');
-  assert.equal($('connect').disabled, false);
-  assert.equal($('connect').dataset.state, 'error');
-  assert.ok(transcriptHas('Gemini closed the connection (1008: invalid token)'));
-  assert.equal(dividers().length, before);
+  assert.equal($('primary').textContent, 'Start');
+  assert.equal($('primary').disabled, false);
+  assert.ok(transcriptHas('Gemini closed the connection'));
+  assert.equal(dividers().length, before + 1);
 
   gemini.setConnectMode('ok');
   await connectLive();
+  assert.equal($('state').textContent, 'live');
 });
 
-test('Gemini closing a live session returns the button to Connect', async () => {
-  // Pins: a remote close with no resumption handle ends in an enabled Connect button.
+test('Gemini closing a live session ends it and returns the button to Start', async () => {
   const { socket } = await connectLive();
   socket.close(1011, 'gone');
   await waitFor(() => $('state').textContent === 'error', { what: 'state error' });
-  assert.equal($('connect').textContent, 'Connect');
-  assert.equal($('connect').disabled, false);
+  assert.equal($('primary').textContent, 'Start');
   assert.ok(transcriptHas('Gemini closed the connection (1011: gone)'));
 });
 
-test('a resume keeps Disconnect and adds no divider', async () => {
-  // Pins: only connecting -> live marks a new session; a resume is the same conversation.
+test('a Gemini resume keeps Stop and adds no divider', async () => {
   const { socket } = await connectLive();
   const count = dividers().length;
   await resume(socket);
-  assert.equal($('connect').textContent, 'Disconnect');
+  assert.equal($('primary').textContent, 'Stop');
   assert.equal(dividers().length, count);
 });
 
-test('a reconnect keeps earlier messages and adds exactly one divider after them', async () => {
-  // Pins: the transcript is kept across Disconnect and Connect, and each new session adds one marker after it.
+test('a new session keeps earlier messages and adds exactly one divider after them', async () => {
   const { socket } = await connectLive();
   socket.send({ serverContent: { outputTranscription: { text: 'first session reply' }, turnComplete: true } });
   await waitFor(() => transcriptHas('first session reply'), { what: 'reply in the transcript' });
   const n = dividers().length;
 
-  hangUp();
+  await hangUp();
   assert.equal(dividers().length, n);
   assert.ok(transcriptHas('first session reply'));
 
@@ -521,52 +587,28 @@ test('a reconnect keeps earlier messages and adds exactly one divider after them
   assert.match(divider.textContent, /^New session started · /);
 });
 
-test('a token request that never answers returns the button to Connect', async () => {
-  // Pins: the page bounds its token request, so a stalled POST api/token ends the
-  // attempt in `error` with an enabled Connect button instead of a stuck Connecting...
-  // The page's timeout is shortened by wrapping AbortSignal.timeout.
-  const realTimeout = AbortSignal.timeout;
-  AbortSignal.timeout = () => realTimeout.call(AbortSignal, 20);
-  onTestFinished(() => { AbortSignal.timeout = realTimeout; });
-  holdTokenMint();
-  click($('connect'));
-  await waitFor(() => $('connect').textContent === 'Connecting...', { what: 'Connecting...' });
-
-  await waitFor(() => $('state').textContent === 'error', { what: 'state error' });
-  assert.equal($('connect').textContent, 'Connect');
-  assert.equal($('connect').disabled, false);
-  assert.ok(transcriptHas('No response from the backend within'));
-});
-
-test('the voice, instructions and their Save are locked while a session runs and free again after', async () => {
+test('the voice, instructions and their Save are locked while a session exists, starting, live or reconnecting, and free again after', async () => {
   const controls = () => ['settings-voice', 'settings-prompt', 'settings-prompt-save'].map((id) => $(id).disabled);
   assert.deepEqual(controls(), [false, false, false]);
-  await connectLive();
-  assert.deepEqual(controls(), [true, true, true]);
-  hangUp();
-  await waitFor(() => $('state').textContent === 'idle', { what: 'state idle' });
-  assert.deepEqual(controls(), [false, false, false]);
-});
-
-test('the voice, instructions and their Save are locked while connecting and while reconnecting, not only while live', async () => {
-  // Pins: the lock covers every state in which a token is minted for a running session.
-  const controls = () => ['settings-voice', 'settings-prompt', 'settings-prompt-save'].map((id) => $(id).disabled);
-  let release = holdTokenMint();
-  click($('connect'));
-  await waitFor(() => $('state').textContent === 'connecting', { what: 'state connecting' });
-  assert.deepEqual(controls(), [true, true, true], 'locked while connecting');
-  release();
+  gemini.setConnectMode('silent');
+  const first = gemini.sessions.length;
+  click($('primary'));
+  await waitFor(() => $('state').textContent === 'starting', { what: 'state starting' });
+  assert.deepEqual(controls(), [true, true, true], 'locked while starting');
+  const socket = await gemini.session(first);
+  socket.send({ setupComplete: {} });
   await waitFor(() => $('state').textContent === 'live', { what: 'state live' });
-  const socket = await gemini.session(gemini.sessions.length - 1);
+  assert.deepEqual(controls(), [true, true, true], 'locked while live');
 
-  release = holdTokenMint(); // holds the resume's token request, so the page stays reconnecting
   socket.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
   socket.send({ goAway: { timeLeft: '5s' } });
   await waitFor(() => $('state').textContent === 'reconnecting', { what: 'state reconnecting' });
   assert.deepEqual(controls(), [true, true, true], 'locked while reconnecting');
-  release();
+  (await gemini.session(first + 1)).send({ setupComplete: {} });
   await waitFor(() => $('state').textContent === 'live', { what: 'state live after resume' });
-  assert.deepEqual(controls(), [true, true, true], 'locked while live again');
+
+  await hangUp();
+  assert.deepEqual(controls(), [false, false, false]);
 });
 
 test('the saved voice and instructions reach the next minted setup', async () => {
@@ -582,8 +624,8 @@ test('the saved voice and instructions reach the next minted setup', async () =>
   }, { what: 'saved preferences' });
 
   await connectLive();
-  const mints = gemini.requests.filter((r: any) => r.url === '/v1beta/auth_tokens');
-  const setup = mints.at(-1).body.bidiGenerateContentSetup;
+  const minted = gemini.requests.filter((r: any) => r.url === '/v1beta/auth_tokens');
+  const setup = minted.at(-1).body.bidiGenerateContentSetup;
   assert.equal(setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Puck');
   assert.ok(setup.systemInstruction.parts[0].text.endsWith('Keep every reply to one short sentence.'));
 });

@@ -10,7 +10,7 @@ import { App } from '@/App';
 import { createAppController } from '@/lib/controller.js';
 import { fakeEnv } from '@/test/fakeEnv';
 
-const NO_KEY = 'No Gemini API key set. Add one in Settings to connect.Open Settings';
+const NO_KEY = 'No Gemini API key set. Add one in Settings to start a session.Open Settings';
 const notice = (name: string) => document.querySelector(`[data-notice="${name}"]`);
 
 async function renderApp(env: ReturnType<typeof fakeEnv>) {
@@ -55,10 +55,19 @@ describe('Notices', () => {
     }
   });
 
+  it('a dropped live connection says the page is reconnecting, and clears once it is back', async () => {
+    const { controller } = await renderApp(fakeEnv());
+    act(() => controller.store.set({ channel: 'down' }));
+    expect(notice('backend')!.textContent).toBe("Can't reach the code-live backend: the live connection dropped. Reconnecting…");
+    expect(notice('backend')!.getAttribute('role')).toBe('alert');
+    act(() => controller.store.set({ channel: 'open' }));
+    expect(notice('backend')).toBeNull();
+  });
+
   it('a refused microphone shows how to recover, and clears with the state', async () => {
     const { controller } = await renderApp(fakeEnv());
     act(() => controller.store.set({ micBlocked: true }));
-    expect(notice('mic-blocked')!.textContent).toBe('Microphone blocked: allow microphone access for this page, then Disconnect and Connect again.');
+    expect(notice('mic-blocked')!.textContent).toBe('Microphone blocked: allow microphone access for this page, then Stop and Start again.');
     expect(notice('mic-blocked')!.getAttribute('role')).toBe('alert');
     act(() => controller.store.set({ micBlocked: false }));
     expect(notice('mic-blocked')).toBeNull();

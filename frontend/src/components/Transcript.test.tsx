@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { act, render, screen } from '@testing-library/react';
 import { Transcript } from './Transcript';
 import { createTranscriptStore } from '@/lib/transcriptStore.js';
-import { installAnnouncements } from '@/lib/announcements.js';
+import { createAnnouncementLog, installAnnouncements } from '@/lib/announcements.js';
 
 const HOSTILE = ['<img src=x onerror=alert(1)>', '</pre><script>x</script>', '"><svg onload=alert(1)>'];
 const KINDS = ['you', 'gemini', 'conductor', 'status', 'error', 'tool_call', 'tool_result'];
@@ -72,7 +72,7 @@ describe('Transcript', () => {
     const evil = '<img src=x onerror=alert(1)><script>alert(2)</script>';
     const listeners: Record<string, (ev: { data: string }) => void> = {};
     const tr = createTranscriptStore();
-    installAnnouncements({ eventSource: { addEventListener: (n: string, fn: (ev: { data: string }) => void) => { listeners[n] = fn; } }, transcript: tr, session: { state: 'idle', sendText() {} }, hostIndicator: { set() {} } });
+    installAnnouncements({ eventSource: { addEventListener: (n: string, fn: (ev: { data: string }) => void) => { listeners[n] = fn; } }, announcements: createAnnouncementLog(tr), hostIndicator: { set() {} } });
     const { container } = render(<Transcript transcript={tr} />);
     act(() => {
       listeners.announce({ data: JSON.stringify({ sessionId: 'c', title: evil, text: `plan ${evil}`, ask: { kind: 'plan', planPath: evil } }) });
@@ -90,9 +90,9 @@ describe('Transcript', () => {
     const region = screen.getByRole('main', { name: 'Transcript' });
     expect(region.getAttribute('aria-live')).toBe('polite');
     expect(region.tabIndex).toBe(0);
-    expect(region.textContent).toBe('Press Connect and start talking.');
+    expect(region.textContent).toBe('Press Start and start talking.');
     act(() => { tr.add('status', 'hello'); });
-    expect(region.textContent).not.toContain('Press Connect');
+    expect(region.textContent).not.toContain('Press Start');
   });
 
   it('scrolls to the bottom on every change', () => {

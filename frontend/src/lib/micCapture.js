@@ -1,25 +1,25 @@
-// The microphone capture of a live session: getUserMedia → the pcm-capture
-// AudioWorklet → 100 ms chunks → 16 kHz PCM16 base64 to session.sendAudio.
-import { createChunker, downsample, floatToPcm16, pcm16ToBase64 } from './audio.js';
+// The microphone capture of the controlling page: getUserMedia → the
+// pcm-capture AudioWorklet → 100 ms chunks → 16 kHz PCM16 to sink.sendAudio.
+import { createChunker, downsample, floatToPcm16 } from './audio.js';
 
 const CHUNK_SECONDS = 0.1;
 
 /**
  * @param {{
  *   getContext: () => any,
- *   session: { sendAudio(data: string): void, readonly micPaused: boolean },
+ *   sink: { sendAudio(pcm: Int16Array): void, readonly micPaused: boolean },
  *   mediaDevices?: { getUserMedia(c: object): Promise<any> },
  *   AudioWorkletNodeImpl?: any,
  *   onError: (e: any) => void,
  *   onStarted?: () => void,
  * }} deps
  */
-export function createMicCapture({ getContext, session, mediaDevices, AudioWorkletNodeImpl = globalThis.AudioWorkletNode, onError, onStarted = () => {} }) {
+export function createMicCapture({ getContext, sink, mediaDevices, AudioWorkletNodeImpl = globalThis.AudioWorkletNode, onError, onStarted = () => {} }) {
   let mic = null; // the current capture: claimed before the first await; its `stop` releases whatever has been acquired so far
 
-  // One capture per session: `mic` is claimed before the first await, so a
-  // 'live' that lands while a start is pending (a resume) starts nothing. A
-  // start that stop() abandoned stops what it acquired and builds nothing.
+  // One capture at a time: `mic` is claimed before the first await, so a start
+  // requested while another is pending starts nothing. A start that stop()
+  // abandoned stops what it acquired and builds nothing.
   function start() {
     const claim = { stop: null };
     mic = claim;
@@ -44,9 +44,9 @@ export function createMicCapture({ getContext, session, mediaDevices, AudioWorkl
       const source = audioCtx.createMediaStreamSource(stream);
       const node = new AudioWorkletNodeImpl(audioCtx, 'pcm-capture');
       const want = Math.round(audioCtx.sampleRate * CHUNK_SECONDS);
-      const chunker = createChunker(want, (all) => session.sendAudio(pcm16ToBase64(floatToPcm16(downsample(all, audioCtx.sampleRate, 16000)))));
+      const chunker = createChunker(want, (all) => sink.sendAudio(floatToPcm16(downsample(all, audioCtx.sampleRate, 16000))));
       // A pause keeps the mic open but discards what it captures.
-      node.port.onmessage = ({ data }) => (session.micPaused ? chunker.clear() : chunker.push(data));
+      node.port.onmessage = ({ data }) => (sink.micPaused ? chunker.clear() : chunker.push(data));
       source.connect(node);
       claim.stop = () => {
         node.port.onmessage = null;
