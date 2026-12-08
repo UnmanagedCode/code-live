@@ -131,7 +131,7 @@ export function createAppController({
       firstState = false;
       const id = reclaim;
       reclaim = null;
-      if (session && session.id === id && !session.hasController) channel.send({ type: 'takeover', sessionId: session.id, epoch: session.epoch });
+      if (session && session.id === id && !session.hasController) channel.send({ type: 'takeover', sessionId: session.id, epoch: session.epoch, keepPause: true });
     }
     // The mic starts once Gemini is live, and keeps running through a resume.
     if (live() && session?.phase === 'live' && !mic.active && audioCtx) mic.start();

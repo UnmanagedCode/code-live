@@ -4,7 +4,9 @@
 // controls it (its audio alone reaches Gemini, model audio goes to it alone, and
 // only it may stop or pause); control moves by a compare-and-set takeover that
 // keeps the Gemini connection; a controller's socket loss keeps the session for
-// the grace period, while stop and a Gemini failure end it at once. After every
+// the grace period, while stop and a Gemini failure end it at once; a reclaim
+// (a takeover with keepPause:true) never lifts a mic pause, while any other
+// takeover resumes a paused mic. After every
 // step that changes control, assertOneController checks every device's latest
 // state agrees and names at most one controller.
 import { test as nodeTest } from 'node:test';
@@ -210,7 +212,7 @@ test('starts are rate limited: the next one past MAX_STARTS in the window gets R
 test('a malformed text frame is BAD_FRAME and the connection stays', async (t) => {
   const { gemini, connect } = await setup(t);
   const a = await connect();
-  for (const bad of ['nope', '[]', 'null', '{"type":5}', '{"type":"start"}', '{"type":"takeover","sessionId":"x","epoch":"1"}', '{"type":"mic","paused":"yes"}', '{"type":"dance"}']) {
+  for (const bad of ['nope', '[]', 'null', '{"type":5}', '{"type":"start"}', '{"type":"takeover","sessionId":"x","epoch":"1"}', '{"type":"takeover","sessionId":"x","epoch":1,"keepPause":"yes"}', '{"type":"mic","paused":"yes"}', '{"type":"dance"}']) {
     a.send(bad);
     assert.equal((await a.json('error')).code, 'BAD_FRAME', bad);
   }
@@ -587,6 +589,56 @@ test('a reconnecting device can take back a controller-less session with the epo
   again.send({ type: 'takeover', sessionId: id, epoch: first.session.epoch });
   await again.json('state', (x) => x.role === 'controller' && x.session.epoch === 3);
   assert.equal(gemini.sessions.length, 1);
+});
+
+// A paused session whose controller dropped, taken back by a new device with `keepPause` as given.
+async function pausedReclaim(t, keepPause, { audio = false } = {}) {
+  const { gemini, connect } = await setup(t);
+  const a = await connect();
+  const b = await connect();
+  const s = await startOn(gemini, a, [b]);
+  a.send({ type: 'mic', paused: true });
+  for (const d of [a, b]) await d.json('state', (x) => x.session?.micPaused === true);
+  await s.next((m) => m.realtimeInput?.audioStreamEnd);
+  a.ws.terminate();
+  const again = await connect();
+  const first = again.lastState();
+  assert.deepEqual([first.session.hasController, first.session.micPaused], [false, true]);
+  const seen = b.frames.length;
+  again.send({ type: 'takeover', sessionId: first.session.id, epoch: first.session.epoch, ...(keepPause === undefined ? {} : { keepPause }) });
+  if (audio) { again.sendAudio(pcm(3200)); again.sendAudio(pcm(3200, 2)); }
+  await again.json('state', (x) => x.role === 'controller');
+  await barrier(s, [again, b]);
+  return { s, again, b, seen };
+}
+
+test('a reclaim with keepPause leaves a paused mic paused: no audio reaches Gemini, no device sees it unpaused, no second audioStreamEnd', async (t) => {
+  const { s, again, b, seen } = await pausedReclaim(t, true, { audio: true });
+  assert.equal(again.lastState().session.micPaused, true);
+  assert.equal(audioMsgs(s).length, 0);
+  const after = b.frames.slice(seen).map((f) => f.data).filter((d) => d.type === 'state');
+  assert.ok(after.length > 0 && after.every((d) => d.session.micPaused === true), 'no device saw the mic unpaused');
+  assert.equal(s.messages.filter((x) => x.realtimeInput?.audioStreamEnd).length, 1);
+  await assertOneController([again, b]);
+});
+
+test('a takeover with keepPause on an unpaused session leaves the mic live', async (t) => {
+  const { gemini, connect } = await setup(t);
+  const a = await connect();
+  const s = await startOn(gemini, a);
+  a.ws.terminate();
+  const again = await connect();
+  const first = again.lastState();
+  again.send({ type: 'takeover', sessionId: first.session.id, epoch: first.session.epoch, keepPause: true });
+  await again.json('state', (x) => x.role === 'controller');
+  assert.equal(again.lastState().session.micPaused, false);
+  again.sendAudio(pcm(3200));
+  await s.next((m) => m.realtimeInput?.audio);
+});
+
+test('a takeover with keepPause:false resumes a paused mic like one without it', async (t) => {
+  const { again } = await pausedReclaim(t, false);
+  assert.equal(again.lastState().session.micPaused, false);
 });
 
 // --- ending ---
