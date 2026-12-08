@@ -276,7 +276,7 @@ export function createLiveHub({
       startSession(d, model);
     },
 
-    takeover(d, { sessionId, epoch }) {
+    takeover(d, { sessionId, epoch, keepPause }) {
       const s = session;
       if (!s) { sendError(d, 'NO_SESSION', 'No session is running.'); return; }
       if (s.controller === d) { sendState(d); return; }
@@ -293,7 +293,8 @@ export function createLiveHub({
       resetBucket(d);
       log(`live: control moved${tag(d)}`);
       // Sets the controller before anything else is sent: no model audio reaches the previous one after its viewer state.
-      if (s.micPaused) s.live.resumeMic(); // broadcasts the new state through the `mic` event
+      // A confirmed takeover resumes a paused mic; a reclaim (keepPause) leaves the pause as the user set it.
+      if (s.micPaused && !keepPause) s.live.resumeMic(); // broadcasts the new state through the `mic` event
       broadcastState();
       note(s, 'status', had ? 'Control moved to another device.' : 'A device took control.');
       flush(s);

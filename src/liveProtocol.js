@@ -78,8 +78,8 @@ export function parseClientFrame(text) {
     case 'start':
       return typeof msg.model === 'string' ? { ok: true, frame: { type: 'start', model: msg.model } } : { ok: false };
     case 'takeover':
-      return typeof msg.sessionId === 'string' && Number.isSafeInteger(msg.epoch)
-        ? { ok: true, frame: { type: 'takeover', sessionId: msg.sessionId, epoch: msg.epoch } }
+      return typeof msg.sessionId === 'string' && Number.isSafeInteger(msg.epoch) && (msg.keepPause === undefined || typeof msg.keepPause === 'boolean')
+        ? { ok: true, frame: { type: 'takeover', sessionId: msg.sessionId, epoch: msg.epoch, keepPause: msg.keepPause === true } }
         : { ok: false };
     case 'stop':
       return { ok: true, frame: { type: 'stop' } };

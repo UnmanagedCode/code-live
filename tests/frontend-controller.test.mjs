@@ -6,13 +6,13 @@
 // only while this page controls a live session; model audio plays only on the
 // controller; losing control silences the page synchronously; a dropped socket
 // silences the page and, on reconnect, takes back a controller-less session it
-// controlled; Stop and the mic toggle come only from the controller; errors and
+// controlled (keeping a mic pause: the reclaim sends keepPause:true); Stop and the mic toggle come only from the controller; errors and
 // endings land in the store and the transcript; one EventSource feeds the host
 // link and conductor updates.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAppController } from '../frontend/src/lib/controller.js';
-import { settingsLocked } from '../frontend/src/lib/controls.js';
+import { settingsLocked, micButtonView } from '../frontend/src/lib/controls.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
 const entriesOf = (tr) => tr.getIds().map((id) => tr.getEntry(id));
@@ -282,10 +282,28 @@ test('a dropped socket silences the page and clears the session; a reconnect rec
   assert.deepEqual([t.sources[0].stopped, t.tracks[0].stopped], [true, true]);
   t.retries.shift()();
   t.open(session({ epoch: 2, hasController: false, graceRemainingMs: 80_000 }));
-  assert.deepEqual(t.ws().frames(), [{ type: 'takeover', sessionId: 's1', epoch: 2 }]);
+  assert.deepEqual(t.ws().frames(), [{ type: 'takeover', sessionId: 's1', epoch: 2, keepPause: true }]);
   assert.equal(t.get().confirm, null, 'no confirmation is shown');
   t.state(session({ epoch: 3 }), 'controller');
   await until(() => t.nodes.length === 2, 'mic restarted');
+});
+
+test('a paused page that reclaims after a blip stays paused and sends no mic audio', async () => {
+  const t = await build();
+  await control(t);
+  t.state(session({ micPaused: true }), 'controller');
+  t.ws().drop();
+  t.retries.shift()();
+  t.open(session({ epoch: 2, hasController: false, micPaused: true, graceRemainingMs: 80_000 }));
+  assert.deepEqual(t.ws().frames(), [{ type: 'takeover', sessionId: 's1', epoch: 2, keepPause: true }]);
+  assert.equal(t.get().micPaused, true);
+  t.state(session({ epoch: 3, micPaused: true }), 'controller');
+  await until(() => t.nodes.length === 2 && t.nodes[1].port.onmessage, 'mic restarted');
+  micChunk(t);
+  assert.deepEqual(t.ws().audio(), []);
+  assert.equal(t.get().micPaused, true);
+  const view = micButtonView(t.get());
+  assert.deepEqual([view.shown, view.pressed], [true, true]);
 });
 
 test('a reconnect does not reclaim a session that has a controller, another session, or one this page only viewed', async () => {

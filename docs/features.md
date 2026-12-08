@@ -45,7 +45,7 @@ User-facing behavior of the Code Live page and its voice tools. Wire shapes are 
 - **Taking over** from a viewing page: **Take over**, then a confirmation `A session is running on another device — take over?` with **Take over** and **Cancel**. Confirming moves control to this page (it creates the audio context in that click) without a new Gemini connection: the conversation continues. The previous controller stops listening and speaking at once, shows `Another device took control. You are viewing.`, and every device logs `Control moved to another device.` A paused mic is resumed by a takeover.
 - **The confirmation is pinned to what you saw.** It names the session and its control epoch; if another device took control first, or the session ended, the takeover is refused (`Another device took control first.`) rather than grabbing a different session. Before you confirm, the confirmation follows the session's newest epoch; a different session, or the session ending, closes it.
 - **Grace period.** When the controlling device disconnects unexpectedly (tab closed or reloaded, network drop), the session stays up for `CONTROLLER_GRACE_MS` (`src/liveHub.js`) with no controller: every device shows `No controller`, the log line `The controlling device disconnected. The session ends in <n> s unless a device takes over.`, and **Take over**. Gemini's voice is not played meanwhile, and conductor updates are queued. If no device takes over in time, the session ends with `Session ended: no device took over in time.`
-- **Reclaim.** A controlling page whose live connection blips takes control back by itself when it reconnects, without the confirmation, if no other device has taken over.
+- **Reclaim.** A controlling page whose live connection blips takes control back by itself when it reconnects, without the confirmation, if no other device has taken over. A mic you paused stays paused.
 - **Explicit ends are immediate:** Stop, a Gemini failure, or a backend restart (`Session ended: the backend stopped.`) end the session at once, whatever the grace period.
 - **Any device can take over**: control is a convenience, not a security boundary. A device reaches the backend only through code-conductor (and its share login when reached through a Funnel).
 
@@ -66,7 +66,7 @@ User-facing behavior of the Code Live page and its voice tools. Wire shapes are 
 - **Pause mic** is shown only on the controlling page, enabled while the session is `live` or `reconnecting`. It toggles to **Resume mic**, and every device shows the `Mic paused` badge while paused.
 - A pause stops sending your audio and tells Gemini the audio stream ended. The connection, the conversation and resumption are unaffected.
 - Gemini finishes what it is saying, and conductor announcements are still spoken. You cannot interrupt Gemini by voice while paused.
-- The pause is kept across Gemini resumes. A takeover clears it, and every new session starts unpaused.
+- The pause is kept across Gemini resumes. A takeover clears it (a reclaim keeps it), and every new session starts unpaused.
 - Pausing mid-sentence may make Gemini answer the part it heard.
 - The browser keeps the microphone open (its recording indicator stays on); audio captured while paused is discarded.
 
