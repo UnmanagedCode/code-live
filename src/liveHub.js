@@ -240,8 +240,12 @@ export function createLiveHub({
           s.speaking = false;
           broadcastState();
           if (ev.state === 'live') {
-            // Only the session's first live is a new conversation: a resume or a fresh-session fallback is not.
-            if (!s.greeted) { s.greeted = true; if (s.controller) s.live.sendText(SESSION_START_NOTICE); }
+            // Only the session's first live is a new conversation: a resume or a fresh-session fallback is not. With updates
+            // already waiting, speaking them is the cue: a notice sent beside them can be merged into one turn that skips them.
+            if (!s.greeted) {
+              s.greeted = true;
+              if (s.controller && s.queue.length === 0 && s.dropped === 0) s.live.sendText(SESSION_START_NOTICE);
+            }
             flush(s);
           }
         } else if (ev.state === 'error') {
