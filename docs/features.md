@@ -33,8 +33,13 @@ User-facing behavior of the Code Live page and its voice tools. Wire shapes are 
 - Each Gemini reply is one transcript bubble. An extended-thinking model reports a turn end with `interactionStatus: IN_PROGRESS` while it keeps working on the same reply (for example around a tool call); that keeps the bubble open. Any other status, or none, closes it.
 - Gemini's audio plays gaplessly on the controlling page only. When Gemini reports it was **interrupted** (you talked over it), queued audio is dropped.
 - **Stop** (controlling page only) ends the session at once, on every device: each shows `Session ended.` and returns to **Start**.
-- A session that fails (Gemini closing it without a way to resume, a failed token mint, resume attempts exhausted) ends at once on every device with an error line and the `error` badge; the button returns to **Start**. Earlier messages stay in the transcript, and the next session adds a new divider.
-- When Gemini announces a connection end (`goAway`, about every 10 minutes) or its socket drops unexpectedly, the backend resumes the same conversation on a fresh token and every device shows `reconnecting`, then `live`. Attempts are spaced out (`resumeDelayMs` doubling: 1, 2, 4, 8 s); after `maxResumeFailures` (5) failed attempts in a row, or with no resumption handle yet, the session fails.
+- A session that fails (Gemini closing it without a way to resume, a failed token mint, resume attempts exhausted, or a replacement session that cannot be opened) ends at once on every device with an error line and the `error` badge; the button returns to **Start**. Earlier messages stay in the transcript, and the next session adds a new divider.
+- When Gemini announces a connection end (`goAway`) or its socket drops unexpectedly while the conversation is active, the backend resumes the same conversation on a fresh token and every device shows `reconnecting`, then `live`. Attempts are spaced out (`resumeDelayMs` doubling: 1, 2, 4, 8 s); after `maxResumeFailures` (5) failed attempts in a row, or with no resumption handle yet, the session fails. Your speech while it reconnects is kept (up to `MAX_PENDING_AUDIO_MS`, `src/liveSession.js`) and sent once it is back.
+- A socket that closes while the conversation is idle (nothing said or heard for `IDLE_AFTER_MS`, `src/liveSession.js`) is not reopened at once: the session still shows `live` and reconnects when you unmute, speak, or a conductor update arrives for a controlling device.
+- When Gemini no longer accepts the saved conversation (it expired), the session carries on: a new Gemini session opens with a summary of the conversation, or its most recent part when the summary fails, so details can be lost. Every device shows one of these lines:
+  - `Gemini's previous session had expired, so a new one was opened. Its memory was restored from a summary of the conversation; details may be missing.`
+  - `Gemini's previous session had expired, so a new one was opened. Its memory was restored from the most recent part of the conversation.`
+  - `Gemini's previous session had expired, so a new one was opened. It starts with no memory of this session.`
 - Without a stored key, a start fails with `No Gemini API key is set; add one in Settings`.
 - **Start while a session runs elsewhere** opens the takeover confirmation instead (see below). Starts are limited to `MAX_STARTS` per `START_WINDOW_MS` (`src/liveHub.js`); beyond that a start is refused with an error line.
 - A session uses the voice and custom instructions saved when it starts (see [Voice and custom instructions](#voice-and-custom-instructions)).
@@ -66,7 +71,7 @@ User-facing behavior of the Code Live page and its voice tools. Wire shapes are 
 - **Pause mic** is shown only on the controlling page, enabled while the session is `live` or `reconnecting`. It toggles to **Resume mic**, and every device shows the `Mic paused` badge while paused.
 - A pause stops sending your audio and tells Gemini the audio stream ended. The connection, the conversation and resumption are unaffected.
 - Gemini finishes what it is saying, and conductor announcements are still spoken. You cannot interrupt Gemini by voice while paused.
-- The pause is kept across Gemini resumes. A takeover clears it (a reclaim keeps it), and every new session starts unpaused.
+- A muted session's Gemini connection may close while it is idle; it reconnects when you unmute, speak, or a conductor update arrives, and the pause is kept across it. The pause is kept across Gemini resumes. A takeover clears it (a reclaim keeps it), and every new session starts unpaused.
 - Pausing mid-sentence may make Gemini answer the part it heard.
 - The browser keeps the microphone open (its recording indicator stays on); audio captured while paused is discarded.
 

@@ -8,7 +8,9 @@ export const LIVE_PATH = '/ws/google.ai.generativelanguage.v1beta.GenerativeServ
 export async function startFakeGemini() {
   const requests = [];
   const sessions = [];
-  const issued = new Set();
+  const issued = new Map(); // token name -> the setup it was minted with
+  let resumeRejection = null;
+  let summaryReply = { status: 200, text: 'Summary of the earlier conversation.', delayMs: 0 };
   const sessionWaiters = [];
   let mintFailure = null;
   let connectMode = 'ok';
@@ -28,9 +30,16 @@ export async function startFakeGemini() {
         return;
       }
       const name = `auth_tokens/fake-${++n}`;
-      issued.add(name);
+      issued.set(name, body?.bidiGenerateContentSetup ?? null);
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ name }));
+      return;
+    }
+    if (req.method === 'POST' && /^\/v1beta\/models\/[^/:]+:generateContent$/.test(req.url)) {
+      const r = summaryReply;
+      if (r.delayMs) await new Promise((resolve) => setTimeout(resolve, r.delayMs));
+      res.writeHead(r.status ?? 200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify('body' in r ? r.body : { candidates: [{ content: { parts: [{ text: r.text }] } }] }));
       return;
     }
     res.writeHead(404).end();
@@ -47,11 +56,17 @@ export async function startFakeGemini() {
         ws.close(1008, 'invalid token');
         return;
       }
+      const setup = issued.get(token);
       issued.delete(token); // single use
+      if (resumeRejection && setup?.sessionResumption?.handle) {
+        ws.close(resumeRejection.code, resumeRejection.reason);
+        return;
+      }
       const messages = [];
       const waiters = [];
       const session = {
         token,
+        setup,
         messages,
         send: (obj) => ws.send(Buffer.from(JSON.stringify(obj)), { binary: true }),
         close: (code = 1000, reason) => ws.close(code, reason),
@@ -89,6 +104,10 @@ export async function startFakeGemini() {
     setMintFailure(f) { mintFailure = f; },
     // 'ok' | 'reject' (close before setupComplete) | 'reject-once' (reject the next connect, then 'ok') | 'silent' (never send setupComplete)
     setConnectMode(m) { connectMode = m; },
+    // {code, reason} closes every connect whose token carries a resumption handle, before setupComplete; null lifts it.
+    setResumeRejection(r) { resumeRejection = r; },
+    // The generateContent reply: {status, text, delayMs} (text as one candidate) or {status, body} (verbatim).
+    setSummaryReply(r) { summaryReply = { status: 200, text: 'Summary of the earlier conversation.', delayMs: 0, ...r }; },
     async session(i) {
       while (sessions.length <= i) await new Promise((r) => sessionWaiters.push(r));
       return sessions[i];

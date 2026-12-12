@@ -83,7 +83,11 @@ export function createAppController({
   const mic = createMicCapture({
     getContext: () => audioCtx,
     sink: {
-      sendAudio: (pcm) => { if (live() && store.get().session?.phase === 'live') channel.sendAudio(pcm); },
+      sendAudio: (pcm) => {
+        // While Gemini reconnects the backend buffers the audio and sends it once the session is ready.
+        const phase = store.get().session?.phase;
+        if (live() && (phase === 'live' || phase === 'reconnecting')) channel.sendAudio(pcm);
+      },
       get micPaused() { return store.get().micPaused; },
     },
     mediaDevices,

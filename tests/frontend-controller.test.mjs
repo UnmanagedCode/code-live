@@ -202,7 +202,7 @@ test('the confirm panel sends the epoch it showed', async () => {
   assert.equal(t.get().confirm, null, 'the session ending closes the panel');
 });
 
-test('only the controller of a live session captures the mic and sends PCM; a pause or another phase sends none', async () => {
+test('only the controller of a live session captures the mic and sends PCM; a pause or a starting phase sends none; reconnecting keeps sending', async () => {
   const t = await build();
   t.open(session());
   await tick();
@@ -222,7 +222,7 @@ test('only the controller of a live session captures the mic and sends PCM; a pa
   micChunk(t);
   t.state(session({ epoch: 2, phase: 'reconnecting' }), 'controller');
   micChunk(t);
-  assert.equal(t.ws().audio().length, 1, 'nothing is sent while Gemini reconnects');
+  assert.equal(t.ws().audio().length, 2, 'mic audio keeps flowing while Gemini reconnects: the backend buffers it');
   assert.equal(t.tracks[0].stopped, false, 'the capture keeps running through a resume');
   t.state(session({ epoch: 2 }), 'controller');
   assert.equal(t.nodes.length, 1, 'state changes start no second capture');

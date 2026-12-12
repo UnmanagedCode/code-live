@@ -12,3 +12,7 @@ export const MODELS = [
 export function getModel(id) {
   return MODELS.find((m) => m.id === id);
 }
+
+// The free-tier text model that summarizes a conversation when a Live session
+// cannot be resumed (src/gemini.js `summarize`).
+export const SUMMARY_MODEL = 'gemini-3.5-flash-lite';

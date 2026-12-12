@@ -6,9 +6,11 @@
 // neither set the setup is unchanged.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MODELS } from '../src/models.js';
+import { MODELS, SUMMARY_MODEL } from '../src/models.js';
+import { createGemini } from '../src/gemini.js';
+import { MAX_CARRIED_CONTEXT_CHARS } from '../src/carryContext.js';
 import { DECLARATIONS } from '../src/tools.js';
-import { SYSTEM_PROMPT, CUSTOM_PROMPT_HEADER, composeSystemPrompt } from '../src/liveSetup.js';
+import { SYSTEM_PROMPT, CUSTOM_PROMPT_HEADER, CARRIED_CONTEXT_HEADER, composeSystemPrompt } from '../src/liveSetup.js';
 import { startFakeGemini, LIVE_PATH } from './fakes/fakeGemini.mjs';
 import { startApp, req, SENTINEL_KEY } from './helpers.mjs';
 import { promises as fs } from 'node:fs';
@@ -24,9 +26,9 @@ async function setup(t, { key = true } = {}) {
 }
 
 // One mint through the backend's own client, as {status, json} (an error's status and {code, error}).
-async function mint(app, { model, resumeHandle } = {}) {
+async function mint(app, { model, resumeHandle, carried } = {}) {
   try {
-    return { status: 200, json: await app.deps.gemini.mintToken({ modelId: model, resumeHandle }) };
+    return { status: 200, json: await app.deps.gemini.mintToken({ modelId: model, resumeHandle, carried }) };
   } catch (e) {
     return { status: e.status, json: { code: e.code, error: e.message }, text: String(e.message) };
   }
@@ -194,4 +196,64 @@ test('an unreachable Gemini is a 502 GEMINI_ERROR', async (t) => {
   assert.equal(r.status, 502);
   assert.equal(r.json.code, 'GEMINI_ERROR');
   assert.ok(!r.text.includes(SENTINEL_KEY));
+});
+
+// --- carried context and the summary call ---
+
+test('a mint with carried context appends it under the header after the built-in prompt and any custom instructions', async (t) => {
+  // Pins: the carried text reaches the fresh session's locked system instruction.
+  const { gemini, app } = await setup(t);
+  await app.deps.prefs.setCustomPrompt('Be brief.');
+  assert.equal((await mint(app, { model: 'gemini-3.8-live', carried: 'User: hello' })).status, 200);
+  const text = setupOf(gemini).systemInstruction.parts[0].text;
+  assert.equal(text, composeSystemPrompt('Be brief.', 'User: hello'));
+  assert.ok(text.includes(`${CARRIED_CONTEXT_HEADER}\nUser: hello`) && text.endsWith('User: hello'));
+});
+
+test('without carried context the setup is unchanged; an oversized or non-string one is INVALID_ARGS and sends nothing', async (t) => {
+  // Pins: the mint contract bounds what is carried.
+  const { gemini, app } = await setup(t);
+  await mint(app, { model: 'gemini-3.8-live', carried: null });
+  assert.equal(setupOf(gemini).systemInstruction.parts[0].text, SYSTEM_PROMPT);
+  gemini.requests.length = 0;
+  for (const carried of ['x'.repeat(MAX_CARRIED_CONTEXT_CHARS + 101), 42]) {
+    const r = await mint(app, { model: 'gemini-3.8-live', carried });
+    assert.equal(r.json.code, 'INVALID_ARGS');
+  }
+  assert.equal(gemini.requests.length, 0);
+});
+
+const generateRequests = (gemini) => gemini.requests.filter((r) => r.url.endsWith(':generateContent'));
+
+test('summarize posts the text model request with the key header and returns the joined text', async (t) => {
+  // Pins: the summary request contract (URL, key only in the header, body shape).
+  const { gemini, app } = await setup(t);
+  gemini.setSummaryReply({ body: { candidates: [{ content: { parts: [{ text: ' First. ' }, { text: 'Second. ' }] } }] } });
+  const out = await app.deps.gemini.summarize({ system: 'Summarize.', text: 'User: hi' });
+  assert.equal(out, 'First. Second.');
+  const [r] = generateRequests(gemini);
+  assert.equal(r.method, 'POST');
+  assert.equal(r.url, `/v1beta/models/${SUMMARY_MODEL}:generateContent`);
+  assert.equal(r.headers['x-goog-api-key'], SENTINEL_KEY);
+  assert.equal(r.headers['content-type'], 'application/json');
+  assert.deepEqual(r.body.systemInstruction, { parts: [{ text: 'Summarize.' }] });
+  assert.deepEqual(r.body.contents, [{ role: 'user', parts: [{ text: 'User: hi' }] }]);
+  assert.equal(typeof r.body.generationConfig.maxOutputTokens, 'number');
+  assert.ok(!JSON.stringify(r.body).includes(SENTINEL_KEY));
+});
+
+test('summarize failures are GEMINI_ERROR with the key scrubbed: non-2xx, no candidates, a timeout; no key is NO_API_KEY', async (t) => {
+  // Pins: failures are surfaced (so the hub falls back to the raw tail) and never echo the key.
+  const { gemini, app } = await setup(t);
+  gemini.setSummaryReply({ status: 400, body: { error: { message: `API key not valid: ${SENTINEL_KEY}` } } });
+  await assert.rejects(app.deps.gemini.summarize({ system: 's', text: 't' }), (e) => e.code === 'GEMINI_ERROR' && /\(400\)/.test(e.message) && !e.message.includes(SENTINEL_KEY) && e.message.includes('[redacted]'));
+  gemini.setSummaryReply({ body: { candidates: [] } });
+  await assert.rejects(app.deps.gemini.summarize({ system: 's', text: 't' }), (e) => e.code === 'GEMINI_ERROR');
+  gemini.setSummaryReply({ text: '   ' });
+  await assert.rejects(app.deps.gemini.summarize({ system: 's', text: 't' }), (e) => e.code === 'GEMINI_ERROR');
+  const slow = createGemini({ base: gemini.base, wsUrl: 'ws://x', keyStore: app.deps.keyStore, prefsStore: app.deps.prefs, summaryTimeoutMs: 30 });
+  gemini.setSummaryReply({ text: 'late', delayMs: 300 });
+  await assert.rejects(slow.summarize({ system: 's', text: 't' }), (e) => e.code === 'GEMINI_ERROR');
+  await app.deps.keyStore.clear();
+  await assert.rejects(app.deps.gemini.summarize({ system: 's', text: 't' }), (e) => e.code === 'NO_API_KEY');
 });

@@ -8,7 +8,8 @@
 // with a fixed message that carries neither the token nor the Gemini URL.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLiveSession } from '../src/liveSession.js';
+import { createLiveSession, IDLE_AFTER_MS, MAX_PENDING_AUDIO_MS } from '../src/liveSession.js';
+import { INPUT_RATE } from '../src/liveProtocol.js';
 import { callTool } from '../src/tools.js';
 import { startFakeGemini } from './fakes/fakeGemini.mjs';
 import { startFakeHost } from './fakes/fakeHost.mjs';
@@ -16,7 +17,7 @@ import { startApp, waitFor, SENTINEL_KEY, CONDUCTOR_A, WORKER } from './helpers.
 
 // The api the live hub gives the session: the backend's own mint and tool dispatcher.
 const backendApi = (app) => ({
-  mintToken: (model, handle) => app.deps.gemini.mintToken({ modelId: model, resumeHandle: handle }),
+  mintToken: (model, handle, carried) => app.deps.gemini.mintToken({ modelId: model, resumeHandle: handle, carried }),
   callTool: (name, args) => callTool(name, args, app.deps.service),
 });
 
@@ -25,7 +26,8 @@ async function setup(t, apiOverrides = {}, sessionOpts = {}) {
   const host = await startFakeHost({ instances: [CONDUCTOR_A, WORKER] });
   const app = await startApp({ gemini, host });
   await app.deps.keyStore.set(SENTINEL_KEY);
-  const api = { ...backendApi(app), ...apiOverrides };
+  const base = backendApi(app);
+  const api = { ...base, ...(typeof apiOverrides === 'function' ? apiOverrides(base) : apiOverrides) }; // a function gets the backend's own api
   const events = [];
   const session = createLiveSession({ api, onEvent: (e) => events.push(e), resumeDelayMs: 0, ...sessionOpts });
   t.after(async () => { session.disconnect(); await app.stop(); await host.close(); await gemini.close(); });
@@ -545,4 +547,256 @@ test('bufferedAmount is 0 without a socket and counts unsent bytes while live', 
   assert.ok(session.bufferedAmount > 0, `buffered ${session.bufferedAmount}`);
   session.disconnect();
   assert.equal(session.bufferedAmount, 0);
+});
+
+// --- lazy reconnect, fresh-session fallback, buffered audio ---
+
+const NOT_FOUND = { code: 1008, reason: 'BidiGenerateContent session not found or expired' };
+const clockOf = () => { const c = { t: 5_000_000 }; c.now = () => c.t; return c; };
+const textOf = (setup) => setup.systemInstruction.parts[0].text;
+const setupOfMint = (gemini, i) => mints(gemini)[i].body.bidiGenerateContentSetup;
+
+// A connected session on `h1`, with the server's handle update already processed.
+async function connected(t, apiOverrides = {}, sessionOpts = {}) {
+  const ctx = await setup(t, apiOverrides, sessionOpts);
+  await ctx.session.connect('gemini-3.8-live');
+  const s0 = await ctx.gemini.session(0);
+  s0.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
+  s0.send({ serverContent: { turnComplete: true } });
+  await waitFor(() => ctx.events.some((e) => e.type === 'turn_complete'));
+  return { ...ctx, s0 };
+}
+
+test('a close while idle keeps the handle and mints nothing; unmuting wakes it with the same handle', async (t) => {
+  // Pins: lazy reconnect (an idle close is dormant, not a resume), the unmute wake event, resume-first on the kept handle.
+  const clock = clockOf();
+  const { gemini, events, session, s0 } = await connected(t, {}, { now: clock.now });
+  session.pauseMic();
+  clock.t += IDLE_AFTER_MS;
+  s0.close(1008, 'Session closed due to client inactivity');
+  await waitFor(() => session.state === 'dormant');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(mints(gemini).length, 1, 'nothing was minted while dormant');
+  assert.equal(session.micPaused, true, 'the pause is kept while dormant');
+  session.resumeMic();
+  await gemini.session(1);
+  await waitFor(() => session.state === 'live');
+  assert.deepEqual(setupOfMint(gemini, 1).sessionResumption, { handle: 'h1' });
+  assert.deepEqual(states(events), ['connecting', 'live', 'dormant', 'reconnecting', 'live']);
+});
+
+test('a close within IDLE_AFTER_MS of activity, or with a tool call in flight, resumes at once', async (t) => {
+  // Pins: an active close keeps today's eager resume; the idle rule needs no tool in flight.
+  const clock = clockOf();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { gemini, events, session, s0 } = await connected(t, { callTool: async () => { await gate; return { ok: true }; } }, { now: clock.now });
+  clock.t += IDLE_AFTER_MS - 1;
+  s0.close(1011, 'recycle');
+  await gemini.session(1);
+  await waitFor(() => session.state === 'live' && states(events).includes('reconnecting'));
+  assert.ok(!states(events).includes('dormant'));
+
+  const s1 = gemini.sessions[1];
+  s1.send({ toolCall: { functionCalls: [{ id: 'c1', name: 'slow', args: {} }] } });
+  await waitFor(() => events.some((e) => e.type === 'tool_call'));
+  clock.t += IDLE_AFTER_MS * 10;
+  s1.close(1011, 'recycle');
+  await gemini.session(2);
+  await waitFor(() => mints(gemini).length === 3 && session.state === 'live');
+  assert.ok(!states(events).includes('dormant'), 'a tool in flight is activity');
+  release();
+});
+
+test('goAway while idle mints nothing; the close that follows makes the session dormant', async (t) => {
+  // Pins: an idle goAway waits for the close instead of resuming.
+  const clock = clockOf();
+  const lines = [];
+  const { gemini, events, session, s0 } = await connected(t, {}, { now: clock.now, log: (l) => lines.push(l) });
+  session.pauseMic();
+  clock.t += IDLE_AFTER_MS;
+  s0.send({ goAway: { timeLeft: '30s' } });
+  s0.close(1008, 'Session closed due to client inactivity');
+  await waitFor(() => session.state === 'dormant');
+  assert.equal(mints(gemini).length, 1);
+  assert.equal(gemini.sessions.length, 1);
+  assert.ok(!states(events).includes('reconnecting'));
+  assert.ok(lines.some((l) => l.startsWith('goAway')), 'the goAway is logged');
+});
+
+test('mic audio while dormant wakes the session and is buffered, then sent in order before any text; frames past the bound are dropped and counted', async (t) => {
+  // Pins: buffering (ordering, the MAX_PENDING_AUDIO_MS bound, newest dropped) and the audio wake event.
+  const clock = clockOf();
+  const lines = [];
+  const { gemini, session, s0 } = await connected(t, {}, { now: clock.now, log: (l) => lines.push(l) });
+  clock.t += IDLE_AFTER_MS;
+  s0.close(1008, 'Session closed due to client inactivity');
+  await waitFor(() => session.state === 'dormant');
+  const bytesPerSecond = INPUT_RATE * 2;
+  const frame = (i) => Buffer.alloc(bytesPerSecond, i + 1).toString('base64'); // one second of audio
+  const sent = Array.from({ length: MAX_PENDING_AUDIO_MS / 1000 + 2 }, (_, i) => frame(i));
+  for (const f of sent) session.sendAudio(f);
+  const s1 = await gemini.session(1);
+  await waitFor(() => session.state === 'live');
+  session.sendText('after the audio');
+  await s1.next((m) => m.realtimeInput?.text === 'after the audio');
+  assert.deepEqual(audioFrames(s1), sent.slice(0, MAX_PENDING_AUDIO_MS / 1000));
+  const at = (pred) => s1.messages.findIndex(pred);
+  assert.ok(at((m) => m.realtimeInput?.audio) < at((m) => m.realtimeInput?.text), 'audio precedes the text');
+  assert.ok(lines.some((l) => /dropped 2 audio frame/.test(l)));
+  assert.ok(lines.some((l) => /replayed 15 buffered audio frame/.test(l)));
+});
+
+test('audio sent while an eager resume is under way is replayed, and a pause meanwhile adds one audioStreamEnd after it', async (t) => {
+  // Pins: buffering in the eager path, and the audioStreamEnd owed when the mic was paused during the replay.
+  const clock = clockOf();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { gemini, events, session, s0 } = await connected(t, (base) => ({ mintToken: (m, h, c) => (h ? gate.then(() => base.mintToken(m, h, c)) : base.mintToken(m, h, c)) }), { now: clock.now });
+  s0.send({ goAway: { timeLeft: '1s' } });
+  await waitFor(() => session.state === 'reconnecting');
+  session.sendAudio('QUJD');
+  session.sendAudio('REVG');
+  session.pauseMic();
+  release();
+  const s1 = await gemini.session(1);
+  await waitFor(() => session.state === 'live');
+  await flushed(session, s1, 'marker');
+  assert.deepEqual(audioFrames(s1), ['QUJD', 'REVG']);
+  assert.equal(streamEnds(s1), 1);
+  const at = (pred) => s1.messages.findIndex(pred);
+  assert.ok(at((m) => m.realtimeInput?.audioStreamEnd) > at((m) => m.realtimeInput?.audio?.data === 'REVG'));
+  assert.deepEqual(micEvents(events), [true]);
+});
+
+for (const rejection of [NOT_FOUND, { code: 1008, reason: 'Requested entity was not found' }]) {
+  test(`a resume rejected with "${rejection.reason}" is never retried: one fresh session opens with the carried context, announced before live`, async (t) => {
+    // Pins: the handle is sent once; the fresh mint has no handle and the carried text; fresh_session precedes live.
+    const carries = [];
+    const { gemini, events, session, s0 } = await connected(t, { carryContext: async () => { carries.push(1); return { text: 'CARRIED-TEXT', source: 'summary' }; } });
+    gemini.setResumeRejection(rejection);
+    s0.close(1011, 'recycle');
+    await gemini.session(1);
+    await waitFor(() => session.state === 'live' && events.some((e) => e.type === 'fresh_session'));
+    assert.equal(mints(gemini).length, 3, 'connect, one resume with the handle, one fresh');
+    assert.deepEqual(setupOfMint(gemini, 1).sessionResumption, { handle: 'h1' });
+    assert.deepEqual(setupOfMint(gemini, 2).sessionResumption, {});
+    assert.ok(textOf(setupOfMint(gemini, 2)).endsWith('CARRIED-TEXT'));
+    assert.equal(carries.length, 1);
+    const kinds = events.map((e) => (e.type === 'state' ? e.state : e.type)).filter((k) => ['reconnecting', 'fresh_session', 'live', 'error'].includes(k));
+    assert.deepEqual(kinds, ['live', 'reconnecting', 'fresh_session', 'live']);
+    assert.equal(events.find((e) => e.type === 'fresh_session').source, 'summary');
+  });
+}
+
+test('transient resume failures (1011, 1008 invalid token) still retry up to maxResumeFailures, with no fresh session', async (t) => {
+  // Pins: only a handle-gone rejection falls back; anything else keeps the retry loop.
+  for (const rejection of [{ code: 1011, reason: 'internal error' }, { code: 1008, reason: 'invalid token' }]) {
+    const carries = [];
+    const { gemini, events, session, s0 } = await connected(t, { carryContext: async () => { carries.push(1); return { text: 'X', source: 'summary' }; } });
+    gemini.setResumeRejection(rejection);
+    const before = mints(gemini).length;
+    s0.close(1011, 'recycle');
+    await waitFor(() => session.state === 'error');
+    assert.equal(mints(gemini).length - before, 5, 'five resume attempts');
+    assert.equal(carries.length, 0);
+    assert.ok(!events.some((e) => e.type === 'fresh_session'));
+    session.disconnect();
+  }
+});
+
+test('a fresh session that cannot be opened ends in error after one attempt', async (t) => {
+  // Pins: no loop after a fallback; the error says the new session could not be opened.
+  let fresh = 0;
+  const { gemini, events, session, s0 } = await connected(t, (base) => ({
+    carryContext: async () => ({ text: 'C', source: 'tail' }),
+    mintToken: (m, h, c) => {
+      if (!h && fresh++ > 0) return Promise.reject(new Error('HTTP 503'));
+      return base.mintToken(m, h, c);
+    },
+  }));
+  gemini.setResumeRejection(NOT_FOUND);
+  s0.close(1011, 'recycle');
+  await waitFor(() => session.state === 'error');
+  assert.equal(fresh, 2, 'the connect, then one fresh attempt');
+  assert.equal(mints(gemini).length, 2, 'connect and the rejected resume reached Gemini; the fresh attempt did not');
+  assert.match(events.at(-1).detail, /new one could not be opened: HTTP 503/);
+});
+
+test('the carried context rides every later mint of the fresh session, resumes included', async (t) => {
+  // Pins: a recycle of the fresh session does not lose the carried text.
+  const { gemini, events, session, s0 } = await connected(t, { carryContext: async () => ({ text: 'CARRIED-TEXT', source: 'summary' }) });
+  gemini.setResumeRejection(NOT_FOUND);
+  s0.close(1011, 'recycle');
+  const s2 = await gemini.session(1);
+  await waitFor(() => events.some((e) => e.type === 'fresh_session') && session.state === 'live');
+  gemini.setResumeRejection(null);
+  s2.send({ sessionResumptionUpdate: { newHandle: 'h2', resumable: true } });
+  s2.send({ serverContent: { turnComplete: true } });
+  await waitFor(() => events.filter((e) => e.type === 'turn_complete').length === 2);
+  s2.send({ goAway: { timeLeft: '1s' } });
+  await gemini.session(2);
+  await waitFor(() => mints(gemini).length === 4 && session.state === 'live');
+  assert.deepEqual(setupOfMint(gemini, 3).sessionResumption, { handle: 'h2' });
+  assert.ok(textOf(setupOfMint(gemini, 3)).endsWith('CARRIED-TEXT'));
+});
+
+test('a tool call in flight at the fallback gets no toolResponse on the fresh socket', async (t) => {
+  // Pins: a late result of an abandoned session never reaches the fresh one.
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { gemini, events, session, s0 } = await connected(t, { callTool: async () => { await gate; return { ok: true }; }, carryContext: async () => ({ text: 'C', source: 'tail' }) });
+  s0.send({ toolCall: { functionCalls: [{ id: 'c-late', name: 'slow', args: {} }] } });
+  await waitFor(() => events.some((e) => e.type === 'tool_call'));
+  gemini.setResumeRejection(NOT_FOUND);
+  s0.close(1011, 'recycle');
+  const s1 = await gemini.session(1);
+  await waitFor(() => events.some((e) => e.type === 'fresh_session') && session.state === 'live');
+  release();
+  await waitFor(() => events.some((e) => e.type === 'tool_result'));
+  await flushed(session, s1, 'marker');
+  assert.equal(s1.messages.filter((m) => m.toolResponse).length, 0);
+});
+
+test('disconnect while dormant, or while the carry is being built, goes idle and mints nothing more', async (t) => {
+  // Pins: abandonment in the two new waiting states.
+  const clock = clockOf();
+  const a = await connected(t, {}, { now: clock.now });
+  clock.t += IDLE_AFTER_MS;
+  a.s0.close(1008, 'Session closed due to client inactivity');
+  await waitFor(() => a.session.state === 'dormant');
+  a.session.disconnect();
+  assert.equal(a.session.state, 'idle');
+  a.session.resumeMic();
+  a.session.sendAudio('QUJD');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(mints(a.gemini).length, 1);
+
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const b = await connected(t, { carryContext: () => gate.then(() => ({ text: 'C', source: 'tail' })) });
+  b.gemini.setResumeRejection(NOT_FOUND);
+  b.s0.close(1011, 'recycle');
+  await waitFor(() => mints(b.gemini).length === 2);
+  b.session.disconnect();
+  release();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(b.session.state, 'idle');
+  assert.equal(mints(b.gemini).length, 2, 'no fresh mint after the disconnect');
+});
+
+test('log lines carry closes, handle fingerprints and outcomes, never the handle, token or key', async (t) => {
+  // Pins: reconnect logging content, and that no secret reaches it.
+  const lines = [];
+  const { gemini, session, s0 } = await connected(t, { carryContext: async () => ({ text: 'C', source: 'summary' }) }, { log: (l) => lines.push(l) });
+  gemini.setResumeRejection(NOT_FOUND);
+  s0.close(1011, 'recycle');
+  await waitFor(() => lines.some((l) => l.startsWith('fresh session live')));
+  const joined = lines.join('\n');
+  assert.match(joined, /socket closed \(code 1011: recycle\) during live, state live/);
+  assert.match(joined, /resume attempt 1\/5 \(handle fp [0-9a-f]{8}\)/);
+  assert.match(joined, /handle fp [0-9a-f]{8} rejected \(1008: BidiGenerateContent session not found or expired\): opening a fresh session/);
+  assert.match(joined, /fresh session live \(context summary, 1 chars\)/);
+  for (const secret of ['h1"', ' h1', 'auth_tokens/', 'access_token', SENTINEL_KEY]) assert.ok(!joined.includes(secret), `a log line carries ${secret}`);
+  session.disconnect();
 });

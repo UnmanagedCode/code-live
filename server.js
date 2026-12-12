@@ -53,7 +53,8 @@ export async function buildDeps(config, opts = {}) {
   const service = createConductorService({ api, link, announcer, hostMcp });
   const gemini = createGemini({ base: config.geminiBase, wsUrl: config.geminiWsUrl, keyStore, prefsStore: prefs, ...(opts.now ? { now: opts.now } : {}), ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) });
   hub = createLiveHub({
-    mintToken: (modelId, resumeHandle) => gemini.mintToken({ modelId, resumeHandle }),
+    mintToken: (modelId, resumeHandle, carried) => gemini.mintToken({ modelId, resumeHandle, carried }),
+    summarize: (req) => gemini.summarize(req),
     callTool: (name, args) => callTool(name, args, service),
     ...(opts.live ?? {}),
   });
