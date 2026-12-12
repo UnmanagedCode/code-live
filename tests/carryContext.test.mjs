@@ -112,5 +112,6 @@ test('neutralizeCarried also catches a delimiter written with combining marks, n
     assert.ok(out.startsWith('> '), `not neutralised: ${JSON.stringify(v)}`);
     assert.ok(out.endsWith('\nplain'));
   }
-  assert.equal(neutralizeCarried('a - b -- c'), 'a - b -- c', 'ordinary dashes are left alone');
+  for (const plain of ['a - b -- c', 'a --- b']) assert.equal(neutralizeCarried(plain), plain, 'dashes inside a line are left alone');
+  assert.equal(neutralizeCarried('- one\n-- two\n--- three'), '- one\n-- two\n> --- three', 'the threshold is three dashes at the start of a line');
 });

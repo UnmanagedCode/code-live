@@ -35,6 +35,8 @@ export const MAX_STARTS = 10;
 export const START_WINDOW_MS = 60000;
 
 // Mint error codes passed on in `ended`.
+// What neutralizeCarried adds to a line (`> `).
+const NEUTRALIZE_PREFIX_CHARS = 2;
 const MINT_CODES = new Set(['NO_API_KEY', 'GEMINI_ERROR']);
 const defaultTimers = { setTimeout: (...a) => setTimeout(...a), clearTimeout: (t) => clearTimeout(t) };
 const defaultLog = (line) => console.log(`code-live: ${new Date().toISOString()} ${line}`);
@@ -270,8 +272,9 @@ export function createLiveHub({
         glog(`carry: summary ok in ${finiteNow() - t0} ms (${input.length} → ${text.length} chars)`);
         return { text, source: 'summary' };
       } catch (e) {
-        // Neutralise before cutting, so the cap holds after the prefixes; again after, for a line the cut itself exposed.
-        const text = neutralizeCarried(tailOf(neutralizeCarried(record), MAX_CARRIED_CONTEXT_CHARS));
+        // Every record line starts with a fixed prefix, so only a mid-line cut can expose a marker line; its "> " prefix
+        // adds 2 chars, which the cut reserves so the result stays within MAX_CARRIED_CONTEXT_CHARS.
+        const text = neutralizeCarried(tailOf(record, MAX_CARRIED_CONTEXT_CHARS - NEUTRALIZE_PREFIX_CHARS));
         glog(`carry: summary failed in ${finiteNow() - t0} ms (${e?.code ?? 'no code'}); using the newest ${text.length} chars`);
         return { text, source: 'tail' };
       }

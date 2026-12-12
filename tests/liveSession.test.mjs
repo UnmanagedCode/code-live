@@ -1014,3 +1014,22 @@ test('a multi-line carry error and a multi-line fresh-mint error are logged as o
   for (const l of lines) assert.ok(!/[\n\r\u0085\u2028\u2029]/.test(l), `a log line holds a line break: ${JSON.stringify(l)}`);
   assert.ok(!/[\n\r]/.test(events.at(-1).detail));
 });
+
+test('connect() after an error abandons running tool calls too: a stale result is not sent on the new socket', async (t) => {
+  // Pins: connect() scopes stale tool results out on its own, without a disconnect() in between.
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { gemini, events, session } = await setup(t, { callTool: async () => { await gate; return { ok: true }; } });
+  await session.connect('gemini-3.8-live');
+  const s0 = await gemini.session(0);
+  s0.send({ toolCall: { functionCalls: [{ id: 'c-old', name: 'slow', args: {} }] } });
+  await waitFor(() => events.some((e) => e.type === 'tool_call'));
+  s0.close(1011, 'no handle yet'); // no handle: the session ends in error
+  await waitFor(() => session.state === 'error');
+  await session.connect('gemini-3.8-live');
+  const s1 = await gemini.session(1);
+  release();
+  await waitFor(() => events.some((e) => e.type === 'tool_result'));
+  await flushed(session, s1, 'marker');
+  assert.equal(s1.messages.filter((m) => m.toolResponse).length, 0);
+});

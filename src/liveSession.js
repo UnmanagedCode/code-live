@@ -339,7 +339,7 @@ export function createLiveSession({
       pending = null;
       handle = null;
       carried = null;
-      toolEpoch++;
+      toolEpoch++; // defensive: connect() bumps it too
       inflight.clear();
       clearAudioBuf();
       if (sock) sock.close(1000);

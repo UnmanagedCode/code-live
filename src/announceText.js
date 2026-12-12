@@ -18,7 +18,7 @@ const BREAKS = '\\n\\r\\v\\f\\u001c-\\u001e\\u0085\\u2028\\u2029';
 const oneLine = (s) => String(s).replace(new RegExp(`[${BREAKS}]+`, 'g'), ' ');
 const safeTitle = (title) => oneLine(title).replaceAll('"', "'");
 const BREAK_SPLIT = new RegExp(`(\\r\\n|[${BREAKS}])`);
-export const INVISIBLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+const INVISIBLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 const MARKER = new RegExp(`^ *(?:${ANNOUNCE_PREFIX.replaceAll(' ', ' +')}|AWAITING(?![A-Za-z0-9]))`, 'i');
 const COMBINING = /\p{Mn}/gu;
 // A line as the marker checks read it: no invisible characters or combining marks, compatibility forms folded, Unicode spaces plain.

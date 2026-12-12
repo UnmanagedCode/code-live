@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { loadConfig } from '../src/config.js';
 import { createGemini } from '../src/gemini.js';
 import { MODELS, SUMMARY_MODEL } from '../src/models.js';
-import { SUMMARY_INSTRUCTION } from '../src/carryContext.js';
+import { SUMMARY_INSTRUCTION, renderRecord } from '../src/carryContext.js';
 import { createLiveSession } from '../src/liveSession.js';
 import { CONNECT_ONLY } from './helpers.mjs';
 
@@ -85,14 +85,14 @@ test(`real Gemini summary: ${SUMMARY_MODEL} accepts the request body and returns
   assert.ok(key, 'GEMINI_API_KEY must be set');
   const config = loadConfig({ CONDUCTOR_PLUGIN_DATA_DIR: '/nonexistent/code-live', CONDUCTOR_URL: 'http://127.0.0.1:1' });
   const gemini = createGemini({ base: config.geminiBase, wsUrl: config.geminiWsUrl, keyStore: { get: async () => key }, prefsStore, summaryTimeoutMs: 30000 });
-  const record = [
-    'User: Please start a conductor to plan the billing migration.',
-    'Assistant called create_conductor_session {}',
-    'create_conductor_session → ok',
-    'Assistant: I started the conductor Billing plan, session cond-1.',
-    'Conductor update from "Billing plan" (session cond-1), awaiting plan approval',
-    'User: Read me the plan.',
-  ].join('\n');
+  const record = renderRecord([
+    { kind: 'user', text: 'Please start a conductor to plan the billing migration.' },
+    { kind: 'tool_call', id: 'c1', name: 'create_conductor_session', args: {} },
+    { kind: 'tool_result', id: 'c1', name: 'create_conductor_session', result: { ok: true } },
+    { kind: 'model', text: 'I started the conductor Billing plan, session cond-1.' },
+    { kind: 'announce', announce: { id: 'a1', sessionId: 'cond-1', title: 'Billing plan', text: 'x', ask: { kind: 'plan' } } },
+    { kind: 'user', text: 'Read me the plan.' },
+  ]);
   const t0 = Date.now();
   const text = await gemini.summarize({ system: SUMMARY_INSTRUCTION, text: record });
   console.log(`real summary latency: ${Date.now() - t0} ms, ${text.length} chars`);
