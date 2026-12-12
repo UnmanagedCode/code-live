@@ -1013,8 +1013,8 @@ test('the marker is in the catch-up: a device that joins after the fallback rend
   assert.deepEqual(c.frames.find((f) => !f.binary && f.data.type === 'catchup').data.entries.find((e) => e.memory !== undefined), sent);
 });
 
-test('only the fresh-session line carries memory: a status line after the fallback, live and in catch-up, has none', async (t) => {
-  // Pins: `memory` is on the fresh-session line alone, including a later line from the same session.
+test('only the fresh-session line sends memory: a status line after the fallback, live and in catch-up, has none on the wire', async (t) => {
+  // Pins: on the wire, live and in catch-up, `memory` appears on the fresh-session line alone, including a later line from the same session.
   const { gemini, connect, a, b, s0 } = await talked(t);
   gemini.setResumeRejection(NOT_FOUND);
   s0.close(1011, 'recycle');
