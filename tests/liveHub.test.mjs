@@ -980,8 +980,8 @@ test("a conductor update queued while starting is spoken at first live instead o
   assert.deepEqual(textMsgs(s1), []);
 });
 
-test("dropped updates waiting at first live also replace the start notice", async (t) => {
-  // Pins: a drop note is pending work too, so the notice is skipped when only `dropped` is non-zero.
+test("dropped updates pending at first live are spoken, drop note first, with no start notice", async (t) => {
+  // Regression check: drops pending at first live always come with a full queue; the drop note is spoken first and no notice is sent.
   const { gemini, app, connect, gate } = await setup(t);
   const a = await connect();
   gate.hold();
