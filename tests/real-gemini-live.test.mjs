@@ -2,7 +2,8 @@
 // The key comes only from the GEMINI_API_KEY env var and stays in memory:
 //   RUN_REAL_GEMINI=1 GEMINI_API_KEY=… [REAL_GEMINI_RUNS=10] node tests/run.mjs tests/real-gemini-live.test.mjs
 // Pins, per pinned model and run, through the hub over real WebSockets: device A
-// starts a session, becomes its controller and hears a spoken turn (binary
+// starts a session, becomes its controller, hears Gemini speak unprompted (the
+// start cue), then hears a spoken turn (binary
 // audio, then turn_complete) for a conductor update that asks the model to
 // remember a word; device B takes over, the Gemini connection count stays the
 // same, A turns viewer and gets no binary frame after that; a second update
@@ -84,8 +85,14 @@ for (const model of MODELS) {
         a.send({ type: 'start', model: model.id });
         await a.find((m) => m.type === 'state' && m.role === 'controller' && m.session?.phase === 'live', 'A controls a live session');
         r.liveMs = ms();
+        const greeting = await spoken(a.frames, 0);
+        r.greetingMs = ms();
+        r.greeting = greeting.text;
+        assert.ok(greeting.audio > 0, 'Gemini speaks after Start, before any update');
+        assert.ok(greeting.text.trim().length > 0, 'the greeting has a model transcript');
+        const mark1 = a.frames.length;
         hub.announce({ id: `smoke-${run}-1`, ...REMEMBER });
-        const first = await spoken(a.frames, 0);
+        const first = await spoken(a.frames, mark1);
         r.firstTurnMs = ms();
         r.firstAudio = first.audio;
         const connectionsBefore = connections;
