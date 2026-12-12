@@ -682,6 +682,7 @@ test('controller socket loss keeps the session for CONTROLLER_GRACE_MS, then end
   assert.deepEqual(timers.delays, [CONTROLLER_GRACE_MS]);
   const line = await b.json('log');
   assert.equal(line.entry.kind, 'status');
+  assert.equal('memory' in line.entry, false);
   clock.t += 30000;
   const late = await connect();
   assert.equal(late.lastState().session.graceRemainingMs, CONTROLLER_GRACE_MS - 30000);
@@ -952,6 +953,8 @@ const carriedIn = (gemini, i) => gemini.requests.filter((r) => r.url === '/v1bet
 // The carried text between the header and the end delimiter of the system instruction minted at index i.
 const carriedBody = (gemini, i) => carriedIn(gemini, i).split(CARRIED_CONTEXT_HEADER.split('\n')[1] + '\n')[1].slice(0, -(CARRIED_CONTEXT_END.length + 1));
 const statusLines = (d) => d.frames.filter((f) => !f.binary && f.data.type === 'log' && f.data.entry.kind === 'status').map((f) => f.data.entry.text);
+const logEntries = (d) => d.frames.filter((f) => !f.binary && f.data.type === 'log').map((f) => f.data.entry);
+const entryMatching = (d, re) => logEntries(d).find((e) => re.test(e.text));
 
 // A session on two devices with some conversation and a resume handle.
 async function talked(t, opts) {
@@ -976,6 +979,11 @@ test('a rejected resume handle keeps the hub session, its devices and its contro
   await b.json('state', isLiveState);
   const s1 = await gemini.session(1);
   for (const d of [a, b]) await waitFor(() => statusLines(d).some((l) => /restored from a summary/.test(l)), { what: 'the summary marker' });
+  for (const d of [a, b]) {
+    const e = entryMatching(d, /restored from a summary/);
+    assert.equal(e.kind, 'status');
+    assert.equal(e.memory, 'restored');
+  }
   assert.ok(!a.types().includes('ended') && !b.types().includes('ended'));
   const after = (await assertOneController([a, b]))[0].session;
   assert.equal(after.id, before.id);
@@ -1000,6 +1008,28 @@ test('the marker is in the catch-up: a device that joins after the fallback rend
   const live = render(a);
   assert.ok(live.some(([, body]) => /restored from a summary/.test(String(body))), 'the page shows the marker');
   assert.deepEqual(render(c), live);
+  const sent = entryMatching(a, /restored from a summary/);
+  assert.equal(sent.memory, 'restored');
+  assert.deepEqual(c.frames.find((f) => !f.binary && f.data.type === 'catchup').data.entries.find((e) => e.memory !== undefined), sent);
+});
+
+test('only the fresh-session line carries memory: a status line after the fallback, live and in catch-up, has none', async (t) => {
+  // Pins: `memory` is on the fresh-session line alone, including a later line from the same session.
+  const { gemini, connect, a, b, s0 } = await talked(t);
+  gemini.setResumeRejection(NOT_FOUND);
+  s0.close(1011, 'recycle');
+  await b.json('state', isLiveState);
+  await waitFor(() => statusLines(a).some((l) => /restored from a summary/.test(l)));
+  await takeOver(b);
+  await waitFor(() => statusLines(a).some((l) => /Control moved/.test(l)), { what: 'the takeover line' });
+  const late = await connect();
+  const caught = (await late.json('catchup')).entries.filter((e) => e.kind === 'status');
+  for (const entries of [logEntries(a), caught]) {
+    const withMemory = entries.filter((e) => 'memory' in e);
+    assert.equal(withMemory.length, 1);
+    assert.match(withMemory[0].text, /restored from a summary/);
+    assert.deepEqual(Object.keys(entries.find((e) => /Control moved/.test(e.text))), ['kind', 'text']);
+  }
 });
 
 test('a failed summary falls back to the newest transcript, without update bodies or tool-result payloads; no conversation carries nothing', async (t) => {
@@ -1015,6 +1045,7 @@ test('a failed summary falls back to the newest transcript, without update bodie
   await b.json('state', isLiveState);
   await waitFor(() => statusLines(b).some((l) => /most recent part/.test(l)), { what: 'the tail marker' });
   const text = carriedIn(gemini, 2);
+  assert.equal(entryMatching(b, /most recent part/).memory, 'restored');
   assert.ok(text.includes('User: Please check the plan') && text.includes('Assistant: Checking it now'));
   assert.ok(text.includes('Result of list_conductor_sessions: ok') && text.includes('Update from conductor "Zed" (session cond-z)'));
   assert.ok(!text.includes(ANNOUNCE_BODY_SENTINEL), 'no update body');
@@ -1029,6 +1060,7 @@ test('a failed summary falls back to the newest transcript, without update bodie
   c.gemini.setResumeRejection(NOT_FOUND);
   s.close(1011, 'recycle');
   await waitFor(() => statusLines(d).some((l) => /no memory/.test(l)), { what: 'the no-memory marker' });
+  assert.equal(entryMatching(d, /no memory/).memory, 'reset');
   assert.equal(generateCalls(c.gemini).length, 0, 'nothing to summarize, no call');
 });
 
