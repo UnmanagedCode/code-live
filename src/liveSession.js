@@ -315,6 +315,7 @@ export function createLiveSession({
       carried = null;
       cancelled.clear();
       inflight.clear();
+      toolEpoch++;
       lastActivityAt = now();
       setState('connecting');
       try {
@@ -338,6 +339,8 @@ export function createLiveSession({
       pending = null;
       handle = null;
       carried = null;
+      toolEpoch++;
+      inflight.clear();
       clearAudioBuf();
       if (sock) sock.close(1000);
       if (handshaking) handshaking.close(1000);

@@ -3,7 +3,7 @@
 // from the session log. Conductor-written update bodies and tool-result payloads
 // are never part of it, so neither reaches the summary model nor the fresh
 // session's system instruction.
-import { safeBody } from './announceText.js';
+import { safeBody, normalizeForMarker } from './announceText.js';
 
 export const MAX_CARRIED_CONTEXT_CHARS = 12_000;
 export const MAX_SUMMARY_INPUT_CHARS = 100_000;
@@ -24,7 +24,7 @@ const label = (s) => oneLine(s).slice(0, MAX_LABEL_CHARS);
 function argsText(args) {
   let text;
   try { text = JSON.stringify(args ?? {}); } catch { text = '{}'; }
-  return (text ?? '{}').slice(0, MAX_ARGS_CHARS);
+  return oneLine(text ?? '{}').slice(0, MAX_ARGS_CHARS); // JSON leaves U+2028 raw
 }
 
 function line(e) {
@@ -32,11 +32,11 @@ function line(e) {
     case 'user': return `User: ${oneLine(e.text)}`;
     case 'model': return `Assistant: ${oneLine(e.text)}`;
     case 'tool_call': return `Assistant called ${label(e.name)} ${argsText(e.args)}`;
-    case 'tool_result': return `${label(e.name)} → ${e.result?.ok === false ? `failed (${label(e.result.code ?? 'error')})` : 'ok'}`;
+    case 'tool_result': return `Result of ${label(e.name)}: ${e.result?.ok === false ? `failed (${label(e.result.code ?? 'error')})` : 'ok'}`;
     case 'announce': {
       const a = e.announce ?? {};
       const ask = a.ask?.kind === 'plan' ? ', awaiting plan approval' : a.ask ? ', awaiting an answer' : '';
-      return `Conductor update from "${label(a.title ?? '')}" (session ${label(a.sessionId ?? '')})${ask}`;
+      return `Update from conductor "${label(a.title ?? '')}" (session ${label(a.sessionId ?? '')})${ask}`;
     }
     default: return null;
   }
@@ -44,8 +44,9 @@ function line(e) {
 
 // Model-written or cut text about to go into the system instruction: a line that reads as a conductor
 // update header, an AWAITING footer or a `---` delimiter (the Settings header, the carried block's own) gets a "> " prefix.
-const INVISIBLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
-export const neutralizeCarried = (text) => safeBody(text, (line) => /^\s*-{3}/.test(line.replace(INVISIBLE, '')));
+// A delimiter is three dashes (any Unicode dash, or a minus sign), read as the marker checks read a line.
+const DELIMITER = /^ *[\p{Pd}\u2212]{3}/u;
+export const neutralizeCarried = (text) => safeBody(text, (line) => DELIMITER.test(normalizeForMarker(line)));
 
 // One line per conversational entry of a session log snapshot; '' when there is none.
 export function renderRecord(entries) {
@@ -55,14 +56,15 @@ export function renderRecord(entries) {
 // The newest whole lines of `record` that fit in `max` chars, marked when it cut anything.
 export function tailOf(record, max) {
   if (record.length <= max) return record;
+  const budget = Math.max(0, max - OMITTED.length - 1); // the omission prefix counts against the cap
   const kept = [];
   let size = 0;
   for (const l of record.split('\n').reverse()) {
     const add = l.length + (kept.length > 0 ? 1 : 0);
-    if (size + add > max) break;
+    if (size + add > budget) break;
     kept.unshift(l);
     size += add;
   }
-  if (kept.length === 0) kept.push(record.slice(-max));
+  if (kept.length === 0) kept.push(budget > 0 ? record.slice(-budget) : '');
   return `${OMITTED}\n${kept.join('\n')}`;
 }

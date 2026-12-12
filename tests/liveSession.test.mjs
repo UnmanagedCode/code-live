@@ -833,11 +833,12 @@ test('buffered audio is also bounded by frame count: tiny frames past MAX_PENDIN
   clock.t += IDLE_AFTER_MS;
   s0.close(1008, 'Session closed due to client inactivity');
   await waitFor(() => session.state === 'dormant');
-  for (let i = 0; i < MAX_PENDING_AUDIO_FRAMES + 3; i++) session.sendAudio('AAA='); // 2 bytes each
+  const sent = Array.from({ length: MAX_PENDING_AUDIO_FRAMES + 3 }, (_, i) => Buffer.from([i >> 8, i & 255]).toString('base64')); // 2 bytes each, all distinct
+  for (const f of sent) session.sendAudio(f);
   const s1 = await gemini.session(1);
   await waitFor(() => session.state === 'live');
   await flushed(session, s1, 'marker');
-  assert.equal(audioFrames(s1).length, MAX_PENDING_AUDIO_FRAMES);
+  assert.deepEqual(audioFrames(s1), sent.slice(0, MAX_PENDING_AUDIO_FRAMES), 'the oldest frames are kept, the newest dropped');
   assert.ok(lines.some((l) => /dropped 3 audio frame/.test(l)));
 });
 
@@ -958,4 +959,58 @@ test('a handle-gone reason on a live close is not classified: the handle is trie
   assert.deepEqual(setupOfMint(gemini, 1).sessionResumption, { handle: 'h1' });
   assert.ok(!events.some((e) => e.type === 'fresh_session'));
   assert.deepEqual(states(events), ['connecting', 'live', 'reconnecting', 'live']);
+});
+
+test('disconnect abandons running tool calls: a result that lands after disconnect and a new connect is not sent', async (t) => {
+  // Pins: disconnect() scopes stale tool results out of a reused session.
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { gemini, events, session, s0 } = await connected(t, { callTool: async () => { await gate; return { ok: true }; } });
+  s0.send({ toolCall: { functionCalls: [{ id: 'c-old', name: 'slow', args: {} }] } });
+  await waitFor(() => events.some((e) => e.type === 'tool_call'));
+  session.disconnect();
+  await session.connect('gemini-3.8-live');
+  const s1 = await gemini.session(1);
+  release();
+  await waitFor(() => events.some((e) => e.type === 'tool_result'));
+  await flushed(session, s1, 'marker');
+  assert.equal(s1.messages.filter((m) => m.toolResponse).length, 0);
+});
+
+test('a tool call abandoned at the fallback no longer counts as in flight: the fresh session can go idle', async (t) => {
+  // Pins: fallback clears the in-flight set (a call that never finishes must not block dormancy forever).
+  const clock = clockOf();
+  const { gemini, events, session, s0 } = await connected(t, { callTool: () => new Promise(() => {}), carryContext: async () => ({ text: 'C', source: 'tail' }) }, { now: clock.now });
+  s0.send({ toolCall: { functionCalls: [{ id: 'never', name: 'slow', args: {} }] } });
+  await waitFor(() => events.some((e) => e.type === 'tool_call'));
+  gemini.setResumeRejection(NOT_FOUND);
+  s0.close(1011, 'recycle');
+  const s1 = await gemini.session(1);
+  await waitFor(() => events.some((e) => e.type === 'fresh_session') && session.state === 'live');
+  s1.send({ sessionResumptionUpdate: { newHandle: 'h2', resumable: true } });
+  s1.send({ serverContent: { turnComplete: true } });
+  await waitFor(() => events.filter((e) => e.type === 'turn_complete').length === 2);
+  clock.t += IDLE_AFTER_MS;
+  s1.close(1008, 'Session closed due to client inactivity');
+  await waitFor(() => session.state === 'dormant');
+  assert.equal(mints(gemini).length, 3, 'no mint while dormant');
+});
+
+test('a multi-line carry error and a multi-line fresh-mint error are logged as one line each', async (t) => {
+  // Pins: clean() at the `carry failed` and `fresh session failed` log sites.
+  const lines = [];
+  let resumed = false;
+  const { gemini, events, session, s0 } = await connected(t, (base) => ({
+    carryContext: async () => { throw new Error('carry\nboom'); },
+    mintToken: (m, h, c) => {
+      if (h) resumed = true;
+      return !h && resumed ? Promise.reject(new Error('boom\nforged')) : base.mintToken(m, h, c);
+    },
+  }), { log: (l) => lines.push(l) });
+  gemini.setResumeRejection(NOT_FOUND);
+  s0.close(1011, 'recycle');
+  await waitFor(() => session.state === 'error');
+  assert.ok(lines.some((l) => l.includes('carry failed: carry boom')) && lines.some((l) => l.includes('fresh session failed: boom forged')), 'both are logged (positive control)');
+  for (const l of lines) assert.ok(!/[\n\r\u0085\u2028\u2029]/.test(l), `a log line holds a line break: ${JSON.stringify(l)}`);
+  assert.ok(!/[\n\r]/.test(events.at(-1).detail));
 });

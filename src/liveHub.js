@@ -270,7 +270,8 @@ export function createLiveHub({
         glog(`carry: summary ok in ${finiteNow() - t0} ms (${input.length} → ${text.length} chars)`);
         return { text, source: 'summary' };
       } catch (e) {
-        const text = neutralizeCarried(tailOf(record, MAX_CARRIED_CONTEXT_CHARS));
+        // Neutralise before cutting, so the cap holds after the prefixes; again after, for a line the cut itself exposed.
+        const text = neutralizeCarried(tailOf(neutralizeCarried(record), MAX_CARRIED_CONTEXT_CHARS));
         glog(`carry: summary failed in ${finiteNow() - t0} ms (${e?.code ?? 'no code'}); using the newest ${text.length} chars`);
         return { text, source: 'tail' };
       }
