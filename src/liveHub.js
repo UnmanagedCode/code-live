@@ -41,11 +41,21 @@ const MINT_CODES = new Set(['NO_API_KEY', 'GEMINI_ERROR']);
 const defaultTimers = { setTimeout: (...a) => setTimeout(...a), clearTimeout: (t) => clearTimeout(t) };
 const defaultLog = (line) => console.log(`code-live: ${new Date().toISOString()} ${line}`);
 
-// The status line every device gets when a fresh Gemini session replaced one that could not be resumed, by what it carries.
-const FRESH_SESSION_NOTE = {
-  summary: "Gemini's previous session had expired, so a new one was opened. Its memory was restored from a summary of the conversation; details may be missing.",
-  tail: "Gemini's previous session had expired, so a new one was opened. Its memory was restored from the most recent part of the conversation.",
-  none: "Gemini's previous session had expired, so a new one was opened. It starts with no memory of this session.",
+// What every device gets when a fresh Gemini session replaced one that could not be resumed, by what it carries:
+// the status line text, and the `memory` value clients key on.
+export const FRESH_SESSION_NOTE = {
+  summary: {
+    text: "Gemini's previous session had expired, so a new one was opened. Its memory was restored from a summary of the conversation; details may be missing.",
+    memory: 'restored',
+  },
+  tail: {
+    text: "Gemini's previous session had expired, so a new one was opened. Its memory was restored from the most recent part of the conversation.",
+    memory: 'restored',
+  },
+  none: {
+    text: "Gemini's previous session had expired, so a new one was opened. It starts with no memory of this session.",
+    memory: 'reset',
+  },
 };
 
 export function createLiveHub({
@@ -95,8 +105,8 @@ export function createLiveHub({
   function broadcastState() { for (const d of [...devices]) sendState(d); }
 
   // A hub status line: kept in the session log and sent to every device.
-  function note(s, kind, text) {
-    const entry = { kind, text };
+  function note(s, kind, text, memory) {
+    const entry = memory === undefined ? { kind, text } : { kind, text, memory };
     s.log.append(entry);
     broadcast({ type: 'log', entry });
   }
@@ -221,7 +231,8 @@ export function createLiveHub({
         broadcastState();
         break;
       case 'fresh_session':
-        note(s, 'status', FRESH_SESSION_NOTE[ev.source] ?? FRESH_SESSION_NOTE.none);
+        const n = FRESH_SESSION_NOTE[ev.source] ?? FRESH_SESSION_NOTE.none;
+        note(s, 'status', n.text, n.memory);
         break;
       case 'state':
         if (ev.state === 'live' || ev.state === 'reconnecting') {

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { CLIENT_FRAME_TYPES, ERROR_CODES, END_REASONS, CLOSE } from '../src/liveProtocol.js';
-import { CONTROLLER_GRACE_MS } from '../src/liveHub.js';
+import { CONTROLLER_GRACE_MS, FRESH_SESSION_NOTE } from '../src/liveHub.js';
 
 const read = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
 const protocol = read('docs/protocol.md');
@@ -37,4 +37,11 @@ test('the README states the single-session rules and cites CONTROLLER_GRACE_MS b
   for (const rule of ['One session', 'One controller', 'Takeover with confirmation', 'compare-and-set', 'Grace on an unexpected loss', 'Explicit ends are immediate']) assert.ok(body.includes(rule), rule);
   const seconds = CONTROLLER_GRACE_MS / 1000;
   assert.equal(new RegExp(`\\b${seconds}\\s*(s\\b|seconds)|\\b${CONTROLLER_GRACE_MS}\\b|90_000`).test(readme), false, 'the README does not restate the grace value');
+});
+
+test('the fresh-session memory values are documented', () => {
+  const values = [...new Set(Object.values(FRESH_SESSION_NOTE).map((n) => n.memory))].sort();
+  assert.deepEqual(values, ['reset', 'restored']);
+  assert.ok(section.includes('`"memory"`') || section.includes('"memory"'), 'the memory field');
+  for (const v of values) assert.ok(section.includes(`\`"${v}"\``), `memory value ${v}`);
 });
