@@ -4,12 +4,14 @@
 // Pins: for each pinned model the backend's locked-setup token connects, the
 // browser client goes live with a non-default voice and appended custom
 // instructions in the setup, a function call round-trips (except CONNECT_ONLY
-// models) and injected text produces a spoken turn.
+// models) and injected text produces a spoken turn; the summary call's request
+// body is accepted by SUMMARY_MODEL and returns text (its latency is printed).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConfig } from '../src/config.js';
 import { createGemini } from '../src/gemini.js';
-import { MODELS } from '../src/models.js';
+import { MODELS, SUMMARY_MODEL } from '../src/models.js';
+import { SUMMARY_INSTRUCTION, renderRecord } from '../src/carryContext.js';
 import { createLiveSession } from '../src/liveSession.js';
 import { CONNECT_ONLY } from './helpers.mjs';
 
@@ -77,3 +79,22 @@ for (const model of MODELS) {
     }
   });
 }
+
+test(`real Gemini summary: ${SUMMARY_MODEL} accepts the request body and returns text`, { skip: !RUN && 'set RUN_REAL_GEMINI=1', timeout: 60000 }, async () => {
+  const key = process.env.GEMINI_API_KEY;
+  assert.ok(key, 'GEMINI_API_KEY must be set');
+  const config = loadConfig({ CONDUCTOR_PLUGIN_DATA_DIR: '/nonexistent/code-live', CONDUCTOR_URL: 'http://127.0.0.1:1' });
+  const gemini = createGemini({ base: config.geminiBase, wsUrl: config.geminiWsUrl, keyStore: { get: async () => key }, prefsStore, summaryTimeoutMs: 30000 });
+  const record = renderRecord([
+    { kind: 'user', text: 'Please start a conductor to plan the billing migration.' },
+    { kind: 'tool_call', id: 'c1', name: 'create_conductor_session', args: {} },
+    { kind: 'tool_result', id: 'c1', name: 'create_conductor_session', result: { ok: true } },
+    { kind: 'model', text: 'I started the conductor Billing plan, session cond-1.' },
+    { kind: 'announce', announce: { id: 'a1', sessionId: 'cond-1', title: 'Billing plan', text: 'x', ask: { kind: 'plan' } } },
+    { kind: 'user', text: 'Read me the plan.' },
+  ]);
+  const t0 = Date.now();
+  const text = await gemini.summarize({ system: SUMMARY_INSTRUCTION, text: record });
+  console.log(`real summary latency: ${Date.now() - t0} ms, ${text.length} chars`);
+  assert.ok(text.length > 0);
+});

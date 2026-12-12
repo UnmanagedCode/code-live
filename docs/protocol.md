@@ -211,7 +211,7 @@ The reply is `{result:{content:[{type:"text",text}…], isError?}}` or `{error:{
    "model":"models/<id>",
    "generationConfig":{"responseModalities":["AUDIO"], "thinkingConfig":{"thinkingLevel":"low"},
      "speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"<voice>"}}}},
-   "systemInstruction":{"parts":[{"text":"<SYSTEM_PROMPT, then any custom instructions>"}]},
+   "systemInstruction":{"parts":[{"text":"<SYSTEM_PROMPT, then any custom instructions, then any carried context>"}]},
    "tools":[{"functionDeclarations":[…DECLARATIONS…]}],
    "inputAudioTranscription":{}, "outputAudioTranscription":{},
    "sessionResumption":{} ,
@@ -221,7 +221,8 @@ The reply is `{result:{content:[{type:"text",text}…], isError?}}` or `{error:{
 - `thinkingConfig` is present only for models with a `thinkingLevel` in `src/models.js`.
 - `sessionResumption` is `{"handle":"<h>"}` when resuming.
 - `speechConfig` is present only when a voice is saved. Its path under `generationConfig` is from the [Live API reference](https://ai.google.dev/api/live).
-- The `systemInstruction` text is `composeSystemPrompt(customPrompt)` from `src/liveSetup.js`: `SYSTEM_PROMPT` alone with no custom instructions, otherwise `SYSTEM_PROMPT`, a blank line, `CUSTOM_PROMPT_HEADER`, a newline and the text. `SYSTEM_PROMPT` is in the same file.
+- The `systemInstruction` text is `composeSystemPrompt(customPrompt, carried)` from `src/liveSetup.js`: `SYSTEM_PROMPT` alone with no custom instructions, otherwise `SYSTEM_PROMPT`, a blank line, `CUSTOM_PROMPT_HEADER`, a newline and the text. With carried context, a blank line, `CARRIED_CONTEXT_HEADER`, a newline, the carried text and a newline plus `CARRIED_CONTEXT_END` follow. Every line of the record starts with a fixed prefix (`User: `, `Assistant: `, `Assistant called `, `Result of `, `Update from conductor `; line breaks in speech and tool arguments become spaces). A line of a summary, or of a cut tail, that reads as an update header, an `AWAITING` footer or a delimiter of three dashes (any Unicode dash, read after NFKD and with combining marks and invisibles removed) gets a `> ` prefix (`neutralizeCarried`, `src/carryContext.js`). The cut reserves the 2 characters of that prefix, so the carried text is always within `MAX_CARRIED_CONTEXT_CHARS`. `SYSTEM_PROMPT` is in the same file.
+- **Carried context** (`mintToken`'s `carried`, a string or `null`) is set only after a resume handle was rejected (see [Resume and fresh session](#resume-and-fresh-session)). It is passed on every later mint of that Gemini session, resumes included.
 - The voice and custom instructions are read from `preferences.json` at every mint, resumes included.
 - The response is `{"name":"auth_tokens/…"}`, and `name` is the token.
 - The token's setup is authoritative: the client's own setup is ignored.
@@ -232,12 +233,23 @@ The reply is `{result:{content:[{type:"text",text}…], isError?}}` or `{error:{
 | code | when |
 |---|---|
 | `UNKNOWN_MODEL` | the model is not a pinned model id |
-| `INVALID_ARGS` | a resume handle fails `/^[A-Za-z0-9_-]{1,256}$/` |
+| `INVALID_ARGS` | a resume handle fails `/^[A-Za-z0-9_-]{1,256}$/`, or `carried` is not a string of at most `MAX_CARRIED_CONTEXT_CHARS` (`src/carryContext.js`) plus a small marker allowance |
 | `NO_API_KEY` | no key stored |
 | `GEMINI_ERROR` | the mint failed; the message is `Gemini token mint failed (<status>): <upstream error.message>`. Any run of 8+ characters copied from the key is replaced with `[redacted]`. Upstream headers and body are never forwarded |
 | `STORE_CORRUPT` | `secrets.json` is unreadable JSON or lacks `geminiApiKey`, or `preferences.json` is malformed (see [architecture](architecture.md#on-disk-state)) |
 
 A mint failure fails the start (or the resume) and ends the session; `NO_API_KEY` and `GEMINI_ERROR` reach the devices as the `ended` frame's `code`.
+
+### Summary call
+
+When a resume handle is rejected, the backend summarizes the conversation with one non-live call (`summarize` in `src/gemini.js`):
+
+- `POST <base>/v1beta/models/<SUMMARY_MODEL>:generateContent` (`SUMMARY_MODEL` is in `src/models.js`), headers `x-goog-api-key: <key>` and `content-type: application/json`. It uses the key itself: ephemeral tokens are documented for Live only.
+- Body: `systemInstruction` (`SUMMARY_INSTRUCTION`), one `user` content with the record, and `generationConfig:{maxOutputTokens, thinkingConfig:{thinkingLevel:"minimal"}}`.
+- The record is `renderRecord` of the session log (`src/carryContext.js`): user and model speech, tool calls (name and arguments cut), tool results as `Result of <name>: ok` or `failed (<code>)`, and conductor updates as `Update from conductor "<title>" (session <id>)` plus the ask kind. Conductor-written update bodies and tool-result payloads are never in it.
+- Timeout `SUMMARY_TIMEOUT_MS` (`createGemini`'s `summaryTimeoutMs`). The result is the joined `candidates[0].content.parts[].text`, trimmed.
+- Failures are `NO_API_KEY`, or `GEMINI_ERROR` for a transport error, a non-2xx status (`Gemini summary failed (<status>): <upstream message>`), a timeout or empty text, scrubbed of the key like a mint error.
+- The key's Google Cloud project is the same as the mints'; rate limits are per project.
 
 ### Live socket
 
@@ -247,8 +259,8 @@ The backend's Live client (`createLiveSession` in `src/liveSession.js`, run by t
 
 | message | when |
 |---|---|
-| `{"realtimeInput":{"audio":{"data":"<b64>","mimeType":"audio/pcm;rate=16000"}}}` | the controlling device's binary frames (16-bit LE mono) while the mic is not paused |
-| `{"realtimeInput":{"audioStreamEnd":true}}` | `pauseMic()` while live, once per pause |
+| `{"realtimeInput":{"audio":{"data":"<b64>","mimeType":"audio/pcm;rate=16000"}}}` | the controlling device's binary frames (16-bit LE mono) while the mic is not paused. Frames received while the session is reconnecting or dormant are buffered (up to `MAX_PENDING_AUDIO_MS` of audio and `MAX_PENDING_AUDIO_FRAMES` frames, `src/liveSession.js`; the newest beyond either are dropped) and sent in order once a socket is ready, before any text |
+| `{"realtimeInput":{"audioStreamEnd":true}}` | `pauseMic()` while live, once per pause; once more after a buffered replay when the mic was paused meanwhile |
 | `{"realtimeInput":{"text":"CONDUCTOR UPDATE from \"<title>\" (session <id>):\n<text>[\n<footer>]"}}` | announcements; does not interrupt current speech. `<footer>` is the `AWAITING ANSWER` / `AWAITING PLAN APPROVAL` line, naming the tool and `session <id>`, when `ask` is set; when `truncated` and `messageKeys` are set (pending ask or not) a last line names `read_conductor_messages`, the session and each key, to read the update whole. Each key stays on that line. Line breaks (`\n`, `\r`, `\v`, `\f`, U+001C–U+001E, U+0085, U+2028, U+2029) in `<title>`, `<id>` and a plan path in the footer become spaces, and `"` in `<title>` becomes `'`. A `<text>` line that reads as `CONDUCTOR UPDATE` or `AWAITING ` gets a leading `> `: invisible characters (`\p{Cf}`, default-ignorable code points) and combining marks (after NFKD) are dropped, any Unicode space counts as a space, case is ignored, and `AWAITING` must end at a word boundary, when deciding; the same breaks split `<text>` into lines. Look-alike letters and markdown-decorated markers are not caught (accepted residual risk). The transcript shows the title and text unchanged |
 | `{"toolResponse":{"functionResponses":[{"id","name","response":<tool result>}]}}` | after each tool call, unless cancelled; no `scheduling` field |
 
@@ -263,7 +275,15 @@ The backend's Live client (`createLiveSession` in `src/liveSession.js`, run by t
 | `toolCall.functionCalls[{id,name,args}]` | the tool runs in-process (`callTool` in `src/tools.js`), then `toolResponse` |
 | `toolCallCancellation.ids` | responses for those ids are dropped |
 | `sessionResumptionUpdate{newHandle,resumable}` | handle kept when `resumable` and non-empty |
-| `goAway` | resume: new token with the handle, new socket (old one closed with 1000) |
+| `goAway` | not idle: resume with a new token and the handle, new socket (old one closed with 1000). Idle: logged only; the close that follows leaves the session dormant |
+
+### Resume and fresh session
+
+- **Idle.** A close of the Gemini socket is idle when no tool call is in flight and nothing was exchanged for `IDLE_AFTER_MS` (`src/liveSession.js`). Activity is audio, text or a `toolResponse` sent, or `serverContent` or a `toolCall` received; `audioStreamEnd` is not. A streaming, unmuted mic never goes idle.
+- **Close handling.** With no resumption handle: `failed`. Idle: the session goes `dormant` (no socket, handle kept, nothing minted); devices still see `phase:"live"`. Otherwise: resume at once.
+- **Wake events** leave `dormant` by resuming on the kept handle (devices see `reconnecting`, then `live`): unmute (including a takeover that resumes the mic), mic audio from the controller, and a conductor update, or queued updates at a takeover, for a session a device controls (muted or not). An update with no controller, and a reclaim with `keepPause:true` and nothing queued, do not wake it.
+- **Resume retries.** Transient failures retry with doubling delays, up to `maxResumeFailures`. A resume handshake closed with `1008` and a reason matching `session not found or expired` or `requested entity was not found` (case-insensitive) is a rejected handle: it is never retried. `1008 invalid token` and `1011` are transient.
+- **Fresh session.** After a rejected handle the backend drops it, cancels the in-flight tool calls (their late results are not sent), builds the carried context (`carryContext` in the hub: the [summary](#summary-call), else the newest whole lines of the record within `MAX_CARRIED_CONTEXT_CHARS` (the omission prefix included), else nothing when there is none) and makes one attempt to open a session without a handle, with the context in `systemInstruction`. Success is announced to devices as a `log` `{kind:"status"}` line (see [Live endpoint](#live-endpoint-apilive)). Failure ends the session `failed` with `detail` `The Gemini session expired and a new one could not be opened: <message>`.
 
 
 ## Live endpoint: `/api/live`
@@ -300,7 +320,7 @@ A frame that does not parse, lacks a field its type needs, has a field of the wr
 **Client → server (binary):** PCM16 little-endian mono at `INPUT_RATE` (16 000 Hz), an even length of 2 … `MAX_AUDIO_FRAME_BYTES`; 100 ms = 3200 bytes recommended.
 - From a viewer: ignored (a frame in flight across a takeover is normal).
 - Empty or odd-length from the controller: close `1007`.
-- While the phase is not `live` (starting, reconnecting): discarded.
+- While the phase is `starting`: discarded. While `reconnecting`, or while a `live` session is dormant: accepted (same rate limit) and buffered by the backend up to `MAX_PENDING_AUDIO_MS` of audio and `MAX_PENDING_AUDIO_FRAMES` frames (`src/liveSession.js`; the newest beyond either are dropped), then sent once Gemini is ready; a client that stops sending during `reconnecting` loses only the audio it did not send.
 - Held to real time: `AUDIO_BYTES_PER_SEC` with a burst of `AUDIO_BURST_BYTES` (`src/liveHub.js`); a frame over the allowance is dropped without a reply. The allowance is refilled to the burst when a device becomes controller.
 - When the Gemini socket holds more than `MAX_UPSTREAM_BUFFERED_BYTES` unsent, the controller is closed `4509`.
 
@@ -360,10 +380,11 @@ A frame that does not parse, lacks a field its type needs, has a field of the wr
 - **Takeover by compare-and-set.** A device confirms against the `sessionId` and `epoch` of the latest `state` it saw. Of two takeovers confirmed against one epoch, the first wins and bumps the epoch; the second gets `STALE_TAKEOVER` and the new `state`. A takeover never grabs a session other than the one confirmed. An accepted takeover keeps the Gemini connection (no new mint), resumes a paused mic (unless `keepPause:true`), sends every device its new `state` (the previous controller turns `viewer` before any further model audio), logs `Control moved to another device.` (or `A device took control.` when there was none), and speaks queued conductor updates.
 - **Controller loss and grace.** When the controller's socket closes, whatever the code (`4508`, `4509` included), the session loses its controller, the epoch goes up, and a timer of `CONTROLLER_GRACE_MS` (`src/liveHub.js`) starts; devices see `hasController:false` with `graceRemainingMs` and a status line. Only an accepted takeover cancels it; when it fires with no controller, the session ends `grace_expired`. Model audio meanwhile is dropped.
 - **Reclaim.** A device whose socket dropped while it controlled a session sends `takeover` with the epoch of its first `state` after reconnecting, without asking, when that state shows the same session with `hasController:false`. The compare-and-set makes this safe against a concurrent takeover. The reclaim carries `keepPause:true`, so a mic paused before the drop stays paused: the hub never lifts the pause, so no audio reaches Gemini and no device sees `micPaused:false`. A client that reclaims without the flag gets the mic resumed like any takeover.
-- **Explicit ends** are immediate, whatever the grace: `stop` (`stopped`), Gemini failing or closing without a resumption handle (`failed`), and backend shutdown (`shutdown`). A Gemini resume (`goAway`) shows as `reconnecting` then `live` and keeps the session.
+- **Explicit ends** are immediate, whatever the grace: `stop` (`stopped`), Gemini failing or closing without a resumption handle, or failing to open the fresh session after a rejected handle (`failed`), and backend shutdown (`shutdown`). A Gemini resume (`goAway`) shows as `reconnecting` then `live` and keeps the session.
+- **Rejected handle.** A resume handle Gemini rejects (expired, or not found) does not end the session: it keeps its `id`, controller, epoch and viewers, and the backend opens a fresh Gemini session. Every device gets a `log` `{kind:"status"}` line saying the model's memory was restored from a summary, restored from the most recent part of the conversation, or that it starts with no memory; it is kept in the catch-up log. A session whose Gemini socket closed while idle keeps `phase:"live"`; the first wake event shows `reconnecting`, then `live`.
 - **Conductor updates** are spoken with `formatAnnouncement` (`src/announceText.js`; text as in [Live socket](#live-socket)) at once when a device controls a `live` session. Otherwise they are queued, at most `MAX_QUEUED_ANNOUNCEMENTS` newest; when a controller is back on a `live` session, `DROPPED_MARKER(n)` goes first if older ones were dropped (it starts with `code-live notice:`, so it cannot pose as a conductor), then the queue in order. Every device is sent every update whether or not it is spoken.
 - **What a device reaches:** any device on the endpoint can take control and so drive the same Gemini session, which can call every [tool](#tools), approval included. The gates are the front door (code-conductor's auth, or Basic Auth through the Funnel) and the `Origin` rule.
-- **Never logged:** the request URL and query (except a `client` label that passed `CLIENT_LABEL_RE`), headers, transcripts, tool arguments and results, and the content of any frame.
+- **Never logged:** the request URL and query (except a `client` label that passed `CLIENT_LABEL_RE`), headers, transcripts, summaries, tool arguments and results, the content of any frame, the key, tokens, and raw resume handles (a handle appears only as the first 8 hex characters of its SHA-256). Every hub line is prefixed `code-live: <ISO time>`.
 
 ### Captions
 

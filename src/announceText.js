@@ -21,9 +21,12 @@ const BREAK_SPLIT = new RegExp(`(\\r\\n|[${BREAKS}])`);
 const INVISIBLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 const MARKER = new RegExp(`^ *(?:${ANNOUNCE_PREFIX.replaceAll(' ', ' +')}|AWAITING(?![A-Za-z0-9]))`, 'i');
 const COMBINING = /\p{Mn}/gu;
-const readsAsMarker = (line) => MARKER.test(line.normalize('NFKD').replace(COMBINING, '').replace(INVISIBLE, '').replace(/\s/gu, ' '));
+// A line as the marker checks read it: no invisible characters or combining marks, compatibility forms folded, Unicode spaces plain.
+export const normalizeForMarker = (line) => line.normalize('NFKD').replace(COMBINING, '').replace(INVISIBLE, '').replace(/\s/gu, ' ');
+const readsAsMarker = (line) => MARKER.test(normalizeForMarker(line));
 // split() with a capture group alternates lines and the breaks between them.
-const safeBody = (text) => String(text).split(BREAK_SPLIT).map((part, i) => (i % 2 === 0 && readsAsMarker(part) ? `> ${part}` : part)).join('');
+// `also(line)` marks further lines to prefix (the carried context's delimiters).
+export const safeBody = (text, also = () => false) => String(text).split(BREAK_SPLIT).map((part, i) => (i % 2 === 0 && (readsAsMarker(part) || also(part)) ? `> ${part}` : part)).join('');
 
 // The line that ends an update whose text is cut: how to read it whole, or, with
 // no key to name, how to read the newest messages.

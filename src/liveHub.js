@@ -6,15 +6,17 @@
 // thread, so each frame handler is one atomic transition.
 //
 //   none ──start──▶ starting ──Gemini live──▶ live ⇄ reconnecting
+//   (a Gemini socket closed while idle leaves the phase `live`: the next wake event reconnects it)
 //   any phase: takeover (CAS) → new controller, epoch+1
 //              controller socket lost → controller none, epoch+1, grace timer
 //              grace fires / stop / Gemini failure / closeAll → ended
 //
-// Never logged: frame content, transcripts, tool arguments or results.
+// Never logged: frame content, transcripts, summaries, tool arguments or results, the key, tokens, raw resume handles.
 import { randomBytes as nodeRandomBytes } from 'node:crypto';
 import { createLiveSession } from './liveSession.js';
 import { formatAnnouncement, DROPPED_MARKER } from './announceText.js';
 import { createSessionLog } from './sessionLog.js';
+import { renderRecord, tailOf, neutralizeCarried, SUMMARY_INSTRUCTION, MAX_CARRIED_CONTEXT_CHARS, MAX_SUMMARY_INPUT_CHARS } from './carryContext.js';
 import { getModel } from './models.js';
 import { audioFrameToBase64, parseClientFrame, CLOSE, INPUT_RATE, OUTPUT_RATE } from './liveProtocol.js';
 
@@ -32,13 +34,23 @@ export const MAX_DEVICES = 32;
 export const MAX_STARTS = 10;
 export const START_WINDOW_MS = 60000;
 
+// What neutralizeCarried adds to a line (`> `).
+const NEUTRALIZE_PREFIX_CHARS = 2;
 // Mint error codes passed on in `ended`.
 const MINT_CODES = new Set(['NO_API_KEY', 'GEMINI_ERROR']);
 const defaultTimers = { setTimeout: (...a) => setTimeout(...a), clearTimeout: (t) => clearTimeout(t) };
-const defaultLog = (line) => console.log(`code-live: ${line}`);
+const defaultLog = (line) => console.log(`code-live: ${new Date().toISOString()} ${line}`);
+
+// The status line every device gets when a fresh Gemini session replaced one that could not be resumed, by what it carries.
+const FRESH_SESSION_NOTE = {
+  summary: "Gemini's previous session had expired, so a new one was opened. Its memory was restored from a summary of the conversation; details may be missing.",
+  tail: "Gemini's previous session had expired, so a new one was opened. Its memory was restored from the most recent part of the conversation.",
+  none: "Gemini's previous session had expired, so a new one was opened. It starts with no memory of this session.",
+};
 
 export function createLiveHub({
   mintToken,
+  summarize,
   callTool,
   WebSocketImpl,
   timers = defaultTimers,
@@ -111,7 +123,10 @@ export function createLiveHub({
 
   // Speaks what piled up: the drop note first, then the updates in order. Only with a controller, while live.
   function flush(s) {
-    if (!s.controller || s.phase !== 'live' || s.live?.state !== 'live') return;
+    if (!s.controller || s.phase !== 'live') return;
+    // Dormant: Gemini's socket closed while idle. There is something to speak, so wake it; the queue is spoken once it is live.
+    if (s.live?.state === 'dormant') { if (s.dropped > 0 || s.queue.length > 0) s.live.wake('takeover'); return; }
+    if (s.live?.state !== 'live') return;
     if (s.dropped > 0) { s.live.sendText(DROPPED_MARKER(s.dropped)); s.dropped = 0; }
     for (const text of s.queue.splice(0)) s.live.sendText(text);
   }
@@ -205,6 +220,9 @@ export function createLiveHub({
         s.micPaused = ev.paused;
         broadcastState();
         break;
+      case 'fresh_session':
+        note(s, 'status', FRESH_SESSION_NOTE[ev.source] ?? FRESH_SESSION_NOTE.none);
+        break;
       case 'state':
         if (ev.state === 'live' || ev.state === 'reconnecting') {
           s.phase = ev.state;
@@ -240,10 +258,32 @@ export function createLiveHub({
     };
     session = s;
     resetBucket(d);
+    const glog = (l) => log(`live: gemini: ${l}`);
+    // What a fresh session starts from when the old one cannot be resumed: a summary of the speech and tool outline,
+    // else its newest tail. Update bodies and tool-result payloads are not in the record.
+    const carryContext = async () => {
+      const record = renderRecord(s.log.snapshot().entries);
+      if (!record) { glog('carry: nothing to carry'); return { text: null, source: 'none' }; }
+      const t0 = finiteNow();
+      try {
+        const input = tailOf(record, MAX_SUMMARY_INPUT_CHARS);
+        const summary = await summarize({ system: SUMMARY_INSTRUCTION, text: input });
+        const text = neutralizeCarried(summary).slice(0, MAX_CARRIED_CONTEXT_CHARS);
+        glog(`carry: summary ok in ${finiteNow() - t0} ms (${input.length} → ${text.length} chars)`);
+        return { text, source: 'summary' };
+      } catch (e) {
+        // Every record line starts with a fixed prefix, so only a mid-line cut can expose a marker line; its "> " prefix
+        // adds 2 chars, which the cut reserves so the result stays within MAX_CARRIED_CONTEXT_CHARS.
+        const text = neutralizeCarried(tailOf(record, MAX_CARRIED_CONTEXT_CHARS - NEUTRALIZE_PREFIX_CHARS));
+        glog(`carry: summary failed in ${finiteNow() - t0} ms (${e?.code ?? 'no code'}); using the newest ${text.length} chars`);
+        return { text, source: 'tail' };
+      }
+    };
     const api = {
-      mintToken: async (m, handle) => {
+      carryContext,
+      mintToken: async (m, handle, carried) => {
         try {
-          const tok = await mintToken(m, handle);
+          const tok = await mintToken(m, handle, carried);
           s.lastMintCode = null;
           return tok;
         } catch (e) {
@@ -253,7 +293,7 @@ export function createLiveHub({
       },
       callTool,
     };
-    const live = createLiveSession({ api, WebSocketImpl, onEvent: (ev) => onLiveEvent(s, live, ev) });
+    const live = createLiveSession({ api, WebSocketImpl, onEvent: (ev) => onLiveEvent(s, live, ev), log: glog, now: finiteNow });
     s.live = live;
     log(`live: session started${tag(d)}`);
     broadcastState();
@@ -318,7 +358,7 @@ export function createLiveHub({
     if (!s || s.controller !== d) { d.audioIgnored++; return; } // a frame in flight across a takeover is normal
     const b64 = audioFrameToBase64(data);
     if (b64 === null) { drop(d, CLOSE.INVALID_PAYLOAD, 'bad audio frame'); return; }
-    if (s.phase !== 'live') return;
+    if (s.phase !== 'live' && s.phase !== 'reconnecting') return; // reconnecting audio is buffered by the session
     const t = now();
     // A backwards or non-finite clock reading (or baseline) adds nothing, so a bad clock cannot lift the bound.
     const elapsed = Number.isFinite(t) && Number.isFinite(d.refilled) ? Math.max(0, t - d.refilled) : 0;
@@ -379,6 +419,8 @@ export function createLiveHub({
       if (s.controller && s.phase === 'live' && s.live?.state === 'live') { flush(s); s.live.sendText(text); return; }
       s.queue.push(text);
       if (s.queue.length > maxQueued) { s.queue.shift(); s.dropped++; }
+      // A muted controller still hears updates: wake a dormant session, which speaks the queue once live. No controller, no wake.
+      if (s.controller && s.phase === 'live' && s.live?.state === 'dormant') s.live.wake('announce');
     },
 
     closeAll() {
