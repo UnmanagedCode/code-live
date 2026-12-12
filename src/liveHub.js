@@ -34,9 +34,9 @@ export const MAX_DEVICES = 32;
 export const MAX_STARTS = 10;
 export const START_WINDOW_MS = 60000;
 
-// Mint error codes passed on in `ended`.
 // What neutralizeCarried adds to a line (`> `).
 const NEUTRALIZE_PREFIX_CHARS = 2;
+// Mint error codes passed on in `ended`.
 const MINT_CODES = new Set(['NO_API_KEY', 'GEMINI_ERROR']);
 const defaultTimers = { setTimeout: (...a) => setTimeout(...a), clearTimeout: (t) => clearTimeout(t) };
 const defaultLog = (line) => console.log(`code-live: ${new Date().toISOString()} ${line}`);
