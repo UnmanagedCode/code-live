@@ -3,6 +3,8 @@
 // from the session log. Conductor-written update bodies and tool-result payloads
 // are never part of it, so neither reaches the summary model nor the fresh
 // session's system instruction.
+import { safeBody } from './announceText.js';
+
 export const MAX_CARRIED_CONTEXT_CHARS = 12_000;
 export const MAX_SUMMARY_INPUT_CHARS = 100_000;
 const MAX_ARGS_CHARS = 300;
@@ -27,8 +29,8 @@ function argsText(args) {
 
 function line(e) {
   switch (e.kind) {
-    case 'user': return `User: ${e.text}`;
-    case 'model': return `Assistant: ${e.text}`;
+    case 'user': return `User: ${oneLine(e.text)}`;
+    case 'model': return `Assistant: ${oneLine(e.text)}`;
     case 'tool_call': return `Assistant called ${label(e.name)} ${argsText(e.args)}`;
     case 'tool_result': return `${label(e.name)} → ${e.result?.ok === false ? `failed (${label(e.result.code ?? 'error')})` : 'ok'}`;
     case 'announce': {
@@ -39,6 +41,11 @@ function line(e) {
     default: return null;
   }
 }
+
+// Model-written or cut text about to go into the system instruction: a line that reads as a conductor
+// update header, an AWAITING footer or a `---` delimiter (the Settings header, the carried block's own) gets a "> " prefix.
+const INVISIBLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+export const neutralizeCarried = (text) => safeBody(text, (line) => /^\s*-{3}/.test(line.replace(INVISIBLE, '')));
 
 // One line per conversational entry of a session log snapshot; '' when there is none.
 export function renderRecord(entries) {

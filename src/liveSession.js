@@ -19,12 +19,18 @@ export const IDLE_AFTER_MS = 30_000;
 // Mic audio kept while there is no socket; frames past it are dropped (the newest).
 export const MAX_PENDING_AUDIO_MS = 15_000;
 const MAX_PENDING_BYTES = INPUT_RATE * 2 * (MAX_PENDING_AUDIO_MS / 1000);
+// The byte bound alone admits 2-byte frames by the hundred thousand; this keeps the buffer's entry count small
+// (it is 10 ms frames for MAX_PENDING_AUDIO_MS, a tenth of the recommended frame size).
+export const MAX_PENDING_AUDIO_FRAMES = 1500;
 // A resume handshake closed with 1008 and a reason matching this means the handle is gone for good.
 const HANDLE_GONE_RE = /session not found or expired|requested entity was not found/i;
 
 // First 8 hex chars of the handle's SHA-256: enough to tell handles apart in a log, useless to resume with.
 const fp = (h) => createHash('sha256').update(String(h)).digest('hex').slice(0, 8);
-const closeText = (code, reason) => `${code}${reason ? ': ' + String(reason).replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 123) : ''}`;
+// Upstream text (a close reason, goAway.timeLeft, an error message) reaches logs and `ended.detail`: one line, cut.
+const clean = (text, max) => String(text).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, ' ').slice(0, max);
+const closeText = (code, reason) => `${code}${reason ? ': ' + clean(reason, 123) : ''}`;
+const MAX_DETAIL_CHARS = 300;
 
 function decode(data) {
   let text;
@@ -58,8 +64,10 @@ export function createLiveSession({
   let paused = false; // mic pause: audio is dropped and Gemini was told the stream ended
   let generation = 0; // bumped by connect/disconnect so stale sockets are ignored
   const cancelled = new Set();
-  const inflight = new Set(); // ids of tool calls still running
+  const inflight = new Set(); // one token per tool call still running
+  let toolEpoch = 0; // bumped when a fallback abandons the session: results of calls begun earlier are not sent
   let carried = null; // context text for the system instruction of every mint of this session
+  let lostText = ''; // the close that took the current socket away
   let lastActivityAt = 0; // last audio/text/toolResponse sent, or serverContent/toolCall received
   let audioBuf = []; // base64 mic frames received with no socket
   let audioBufBytes = 0;
@@ -75,6 +83,7 @@ export function createLiveSession({
 
   function setState(s, detail) {
     state = s;
+    if (s === 'error' && detail) detail = clean(detail, MAX_DETAIL_CHARS);
     if (s !== 'reconnecting' && s !== 'dormant') clearAudioBuf();
     if (paused && s !== 'live' && s !== 'reconnecting' && s !== 'dormant') {
       paused = false;
@@ -165,13 +174,14 @@ export function createLiveSession({
         log(`socket closed (code ${closeText(ev.code, ev.reason)}) during ${established ? 'live' : 'handshake'}, state ${state}`);
         if (!ready) {
           const gone = Boolean(resumeHandle) && ev.code === 1008 && HANDLE_GONE_RE.test(ev.reason ?? '');
-          fail(`Gemini closed the connection (${ev.code}${ev.reason ? ': ' + ev.reason : ''})`, gone ? { handleGone: true, closeText: closeText(ev.code, ev.reason) } : undefined);
+          fail(`Gemini closed the connection (${closeText(ev.code, ev.reason)})`, gone ? { handleGone: true, closeText: closeText(ev.code, ev.reason) } : undefined);
           return;
         }
         if (ws !== sock) return;
         ws = null;
+        lostText = closeText(ev.code, ev.reason);
         if (state !== 'live') return;
-        if (!handle) setState('error', `Gemini closed the connection (${ev.code}${ev.reason ? ': ' + ev.reason : ''})`);
+        if (!handle) setState('error', `Gemini closed the connection (${lostText})`);
         else if (isIdle()) {
           log(`idle close: dormant until a wake (handle fp ${fp(handle)})`);
           setState('dormant');
@@ -200,13 +210,14 @@ export function createLiveSession({
       try {
         await open(gen, handle);
         if (gen !== generation) return;
+        if (!ws) throw new Error(`Gemini closed the connection right after setup (${lostText})`);
         log('resume succeeded');
         goLive();
         return;
       } catch (e) {
         if (gen !== generation) return;
         if (e.handleGone) { await fallback(gen, e); return; }
-        log(`resume attempt ${failures + 1} failed: ${e?.message ?? e}`);
+        log(`resume attempt ${failures + 1} failed: ${clean(e?.message ?? e, 200)}`);
         lastError = e;
       }
     }
@@ -218,16 +229,18 @@ export function createLiveSession({
   async function fallback(gen, gone) {
     log(`handle fp ${fp(handle)} rejected (${gone.closeText}): opening a fresh session`);
     handle = null;
-    for (const id of inflight) cancelled.add(id); // a late result belongs to the abandoned session
+    toolEpoch++; // a late result belongs to the abandoned session
+    inflight.clear();
     let ctx = { text: null, source: 'none' };
-    try { if (api.carryContext) ctx = await api.carryContext(); } catch (e) { log(`carry failed: ${e?.message ?? e}`); }
+    try { if (api.carryContext) ctx = await api.carryContext(); } catch (e) { log(`carry failed: ${clean(e?.message ?? e, 200)}`); }
     if (gen !== generation) return;
     carried = ctx.text ?? null;
     try {
       await open(gen, null);
+      if (gen === generation && !ws) throw new Error(`Gemini closed the connection right after setup (${lostText})`);
     } catch (e) {
       if (gen !== generation) return;
-      log(`fresh session failed: ${e?.message ?? e}`);
+      log(`fresh session failed: ${clean(e?.message ?? e, 200)}`);
       setState('error', `The Gemini session expired and a new one could not be opened: ${e?.message ?? 'unknown error'}`);
       return;
     }
@@ -242,12 +255,15 @@ export function createLiveSession({
     const { id, name } = call;
     const args = call.args ?? {};
     emit({ type: 'tool_call', id, name, args });
-    inflight.add(id);
+    const token = {};
+    const epoch = toolEpoch;
+    inflight.add(token);
     let result;
     try { result = await api.callTool(name, args); }
     catch (e) { result = { ok: false, code: 'CLIENT_ERROR', message: String(e?.message ?? e) }; }
-    inflight.delete(id);
+    inflight.delete(token);
     emit({ type: 'tool_result', id, name, result });
+    if (epoch !== toolEpoch) return;
     if (cancelled.has(id)) { cancelled.delete(id); return; }
     lastActivityAt = now();
     send({ toolResponse: { functionResponses: [{ id, name, response: result }] } });
@@ -277,7 +293,7 @@ export function createLiveSession({
     else if (upd && !upd.resumable) log('resumption update: not resumable');
     if (msg.goAway) {
       const idle = isIdle();
-      log(`goAway (timeLeft ${msg.goAway.timeLeft ?? 'unknown'}): ${idle ? 'idle, waiting for the close' : 'resuming now'}`);
+      log(`goAway (timeLeft ${clean(msg.goAway.timeLeft ?? 'unknown', 40)}): ${idle ? 'idle, waiting for the close' : 'resuming now'}`);
       if (!idle) reconnect();
     }
   }
@@ -303,7 +319,10 @@ export function createLiveSession({
       setState('connecting');
       try {
         await open(gen, resumeHandle);
-        if (gen === generation) setState('live');
+        if (gen !== generation) return;
+        if (ws) setState('live');
+        else if (handle) reconnect(); // the socket closed in the same burst as setupComplete
+        else setState('error', `Gemini closed the connection (${lostText})`);
       } catch (e) {
         if (gen === generation) setState('error', String(e?.message ?? e));
       }
@@ -333,7 +352,7 @@ export function createLiveSession({
         send({ realtimeInput: { audio: { data, mimeType: MIME_IN } } });
       } else if (state === 'reconnecting' || state === 'dormant') {
         const bytes = Buffer.byteLength(data, 'base64');
-        if (audioBufBytes + bytes > MAX_PENDING_BYTES) audioDropped++;
+        if (audioBufBytes + bytes > MAX_PENDING_BYTES || audioBuf.length >= MAX_PENDING_AUDIO_FRAMES) audioDropped++;
         else { audioBuf.push(data); audioBufBytes += bytes; }
         wake('audio');
       }

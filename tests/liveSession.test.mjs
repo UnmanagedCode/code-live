@@ -8,7 +8,8 @@
 // with a fixed message that carries neither the token nor the Gemini URL.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLiveSession, IDLE_AFTER_MS, MAX_PENDING_AUDIO_MS } from '../src/liveSession.js';
+import { createLiveSession, IDLE_AFTER_MS, MAX_PENDING_AUDIO_MS, MAX_PENDING_AUDIO_FRAMES } from '../src/liveSession.js';
+import { CARRIED_CONTEXT_END } from '../src/liveSetup.js';
 import { INPUT_RATE } from '../src/liveProtocol.js';
 import { callTool } from '../src/tools.js';
 import { startFakeGemini } from './fakes/fakeGemini.mjs';
@@ -681,7 +682,7 @@ for (const rejection of [NOT_FOUND, { code: 1008, reason: 'Requested entity was 
     assert.equal(mints(gemini).length, 3, 'connect, one resume with the handle, one fresh');
     assert.deepEqual(setupOfMint(gemini, 1).sessionResumption, { handle: 'h1' });
     assert.deepEqual(setupOfMint(gemini, 2).sessionResumption, {});
-    assert.ok(textOf(setupOfMint(gemini, 2)).endsWith('CARRIED-TEXT'));
+    assert.ok(textOf(setupOfMint(gemini, 2)).endsWith(`CARRIED-TEXT\n${CARRIED_CONTEXT_END}`));
     assert.equal(carries.length, 1);
     const kinds = events.map((e) => (e.type === 'state' ? e.state : e.type)).filter((k) => ['reconnecting', 'fresh_session', 'live', 'error'].includes(k));
     assert.deepEqual(kinds, ['live', 'reconnecting', 'fresh_session', 'live']);
@@ -738,7 +739,7 @@ test('the carried context rides every later mint of the fresh session, resumes i
   await gemini.session(2);
   await waitFor(() => mints(gemini).length === 4 && session.state === 'live');
   assert.deepEqual(setupOfMint(gemini, 3).sessionResumption, { handle: 'h2' });
-  assert.ok(textOf(setupOfMint(gemini, 3)).endsWith('CARRIED-TEXT'));
+  assert.ok(textOf(setupOfMint(gemini, 3)).endsWith(`CARRIED-TEXT\n${CARRIED_CONTEXT_END}`));
 });
 
 test('a tool call in flight at the fallback gets no toolResponse on the fresh socket', async (t) => {
@@ -799,4 +800,162 @@ test('log lines carry closes, handle fingerprints and outcomes, never the handle
   assert.match(joined, /fresh session live \(context summary, 1 chars\)/);
   for (const secret of ['h1"', ' h1', 'auth_tokens/', 'access_token', SENTINEL_KEY]) assert.ok(!joined.includes(secret), `a log line carries ${secret}`);
   session.disconnect();
+});
+
+// --- review round 1 ---
+
+test('upstream text cannot forge a log line or an ended detail: a close reason, goAway.timeLeft or a mint error with line breaks is one clean line, and the detail is capped', async (t) => {
+  // Pins: closeText-style sanitising of every upstream string that reaches a log or setState('error').
+  const lines = [];
+  const a = await connected(t, {}, { log: (l) => lines.push(l) });
+  a.gemini.setResumeRejection({ code: 1011, reason: 'boom\nforged log line' });
+  a.s0.send({ goAway: { timeLeft: '1s\nforged timeleft' } });
+  await waitFor(() => a.session.state === 'error');
+  const detail = a.events.at(-1).detail;
+  assert.ok(lines.some((l) => l.includes('forged log line')) && lines.some((l) => l.includes('forged timeleft')), 'the text is logged (positive control)');
+  for (const l of lines) assert.ok(!/[\n\r]/.test(l), `a log line holds a line break: ${JSON.stringify(l)}`);
+  assert.ok(!/[\n\r]/.test(detail) && detail.length <= 300);
+  a.session.disconnect();
+
+  const b = await connected(t, (base) => ({ mintToken: (m, h, c) => (h ? Promise.reject(new Error(`${'x'.repeat(1000)}\nforged`)) : base.mintToken(m, h, c)) }), { log: (l) => lines.push(l) });
+  b.s0.send({ goAway: { timeLeft: '1s' } });
+  await waitFor(() => b.session.state === 'error');
+  const long = b.events.at(-1).detail;
+  assert.ok(!/[\n\r]/.test(long) && long.length <= 300, 'a long multi-line mint error is cut and flattened');
+  for (const l of lines) assert.ok(!/[\n\r]/.test(l));
+});
+
+test('buffered audio is also bounded by frame count: tiny frames past MAX_PENDING_AUDIO_FRAMES are dropped and counted', async (t) => {
+  // Pins: 2-byte frames cannot slip 240 000 entries under the byte bound.
+  const clock = clockOf();
+  const lines = [];
+  const { gemini, session, s0 } = await connected(t, {}, { now: clock.now, log: (l) => lines.push(l) });
+  clock.t += IDLE_AFTER_MS;
+  s0.close(1008, 'Session closed due to client inactivity');
+  await waitFor(() => session.state === 'dormant');
+  for (let i = 0; i < MAX_PENDING_AUDIO_FRAMES + 3; i++) session.sendAudio('AAA='); // 2 bytes each
+  const s1 = await gemini.session(1);
+  await waitFor(() => session.state === 'live');
+  await flushed(session, s1, 'marker');
+  assert.equal(audioFrames(s1).length, MAX_PENDING_AUDIO_FRAMES);
+  assert.ok(lines.some((l) => /dropped 3 audio frame/.test(l)));
+});
+
+test('a same-id tool call on the fresh session still gets its toolResponse; the abandoned call\'s late result does not', async (t) => {
+  // Pins: the stale-result guard is scoped to the abandoned session, not to the id.
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let calls = 0;
+  const { gemini, events, session, s0 } = await connected(t, {
+    callTool: async () => { if (calls++ === 0) { await gate; return { ok: true, which: 'stale' }; } return { ok: true, which: 'fresh' }; },
+    carryContext: async () => ({ text: 'C', source: 'tail' }),
+  });
+  s0.send({ toolCall: { functionCalls: [{ id: 'same', name: 'slow', args: {} }] } });
+  await waitFor(() => events.some((e) => e.type === 'tool_call'));
+  gemini.setResumeRejection(NOT_FOUND);
+  s0.close(1011, 'recycle');
+  const s1 = await gemini.session(1);
+  await waitFor(() => events.some((e) => e.type === 'fresh_session') && session.state === 'live');
+  s1.send({ toolCall: { functionCalls: [{ id: 'same', name: 'slow', args: {} }] } });
+  const msg = await s1.next((m) => m.toolResponse);
+  assert.equal(msg.toolResponse.functionResponses[0].response.which, 'fresh');
+  release();
+  await waitFor(() => events.filter((e) => e.type === 'tool_result').length === 2);
+  await flushed(session, s1, 'marker');
+  assert.equal(s1.messages.filter((m) => m.toolResponse).length, 1, 'the stale result was not sent');
+});
+
+// A socket double: the server's setupComplete and (per plan) a close arrive in one synchronous burst.
+function scriptedSockets(plan) {
+  const sockets = [];
+  class Sock {
+    readyState = 1;
+    listeners = {};
+    constructor() {
+      this.mode = plan[sockets.length] ?? 'ok';
+      sockets.push(this);
+      queueMicrotask(() => this.emit('open', {}));
+    }
+    addEventListener(t, fn) { (this.listeners[t] ??= []).push(fn); }
+    emit(t, ev) { for (const fn of this.listeners[t] ?? []) fn(ev); }
+    send(d) {
+      if (!JSON.parse(d).setup) return;
+      this.emit('message', { data: '{"setupComplete":{}}' });
+      if (this.mode === 'close-after-setup') { this.readyState = 3; this.emit('close', { code: 1011, reason: 'gone' }); }
+    }
+    close() { this.readyState = 3; }
+  }
+  return { Sock, sockets };
+}
+const plainApi = { mintToken: async () => ({ token: 't', wsUrl: 'wss://x' }), callTool: async () => ({}) };
+
+test('a socket closed in the same burst as setupComplete never leaves a "live" session with no socket: connect ends in error', async () => {
+  // Pins: the go-live step checks the socket is still there (no handle: error).
+  const { Sock, sockets } = scriptedSockets(['close-after-setup']);
+  const events = [];
+  const session = createLiveSession({ api: plainApi, WebSocketImpl: Sock, onEvent: (e) => events.push(e), resumeDelayMs: 0 });
+  await session.connect('gemini-3.8-live');
+  assert.equal(session.state, 'error');
+  assert.match(events.at(-1).detail, /1011/);
+  assert.ok(!states(events).includes('live'));
+  assert.equal(sockets.length, 1);
+});
+
+test('the same close during a resume counts as a failed attempt and the loop goes on to a live socket', async () => {
+  // Pins: reconnect() never goes live on a socket that is already gone.
+  const { Sock, sockets } = scriptedSockets(['ok', 'close-after-setup', 'ok']);
+  const events = [];
+  const session = createLiveSession({ api: plainApi, WebSocketImpl: Sock, onEvent: (e) => events.push(e), resumeDelayMs: 0 });
+  await session.connect('gemini-3.8-live');
+  sockets[0].emit('message', { data: JSON.stringify({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } }) });
+  sockets[0].emit('message', { data: JSON.stringify({ goAway: { timeLeft: '1s' } }) });
+  await waitFor(() => sockets.length === 3 && session.state === 'live');
+  assert.equal(sockets[2].readyState, 1, 'live on an open socket');
+  assert.deepEqual(states(events), ['connecting', 'live', 'reconnecting', 'live']);
+  session.disconnect();
+});
+
+test('a socket closed in the same burst as the fresh session\'s setupComplete ends the session in error, not live', async () => {
+  // Pins: the fallback's go-live step has the same guard.
+  const { Sock, sockets } = scriptedSockets(['ok', 'reject-handshake', 'close-after-setup']);
+  const orig = Sock.prototype.send;
+  Sock.prototype.send = function send(d) { // the resume handshake is closed with a handle-gone reason
+    if (this.mode === 'reject-handshake' && JSON.parse(d).setup) { this.readyState = 3; this.emit('close', { code: 1008, reason: NOT_FOUND.reason }); return; }
+    orig.call(this, d);
+  };
+  const events = [];
+  const session = createLiveSession({ api: { ...plainApi, carryContext: async () => ({ text: 'C', source: 'tail' }) }, WebSocketImpl: Sock, onEvent: (e) => events.push(e), resumeDelayMs: 0 });
+  await session.connect('gemini-3.8-live');
+  sockets[0].emit('message', { data: JSON.stringify({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } }) });
+  sockets[0].emit('message', { data: JSON.stringify({ goAway: { timeLeft: '1s' } }) });
+  await waitFor(() => session.state === 'error');
+  assert.match(events.at(-1).detail, /new one could not be opened/);
+  assert.ok(!events.some((e) => e.type === 'fresh_session'));
+});
+
+for (const kind of ['audio', 'text']) {
+  test(`${kind} sent to Gemini counts as activity: a close 1011 within IDLE_AFTER_MS of it resumes at once`, async (t) => {
+    // Pins: sendAudio / sendText refresh the idle clock (the last server traffic alone would make this close idle).
+    const clock = clockOf();
+    const { gemini, events, session, s0 } = await connected(t, {}, { now: clock.now });
+    clock.t += IDLE_AFTER_MS; // idle by server traffic alone
+    if (kind === 'audio') session.sendAudio('QUJD'); else session.sendText('hello');
+    clock.t += IDLE_AFTER_MS - 1;
+    s0.close(1011, 'recycle');
+    await gemini.session(1);
+    await waitFor(() => session.state === 'live' && mints(gemini).length === 2);
+    assert.deepEqual(setupOfMint(gemini, 1).sessionResumption, { handle: 'h1' });
+    assert.ok(!states(events).includes('dormant'));
+  });
+}
+
+test('a handle-gone reason on a live close is not classified: the handle is tried once on a resume first, and no fresh session opens before that', async (t) => {
+  // Pins: the classifier applies to a resume handshake only.
+  const { gemini, events, session, s0 } = await connected(t, { carryContext: async () => ({ text: 'C', source: 'summary' }) });
+  s0.close(1008, 'Requested entity was not found');
+  await gemini.session(1);
+  await waitFor(() => session.state === 'live' && mints(gemini).length === 2);
+  assert.deepEqual(setupOfMint(gemini, 1).sessionResumption, { handle: 'h1' });
+  assert.ok(!events.some((e) => e.type === 'fresh_session'));
+  assert.deepEqual(states(events), ['connecting', 'live', 'reconnecting', 'live']);
 });

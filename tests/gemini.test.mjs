@@ -10,7 +10,7 @@ import { MODELS, SUMMARY_MODEL } from '../src/models.js';
 import { createGemini } from '../src/gemini.js';
 import { MAX_CARRIED_CONTEXT_CHARS } from '../src/carryContext.js';
 import { DECLARATIONS } from '../src/tools.js';
-import { SYSTEM_PROMPT, CUSTOM_PROMPT_HEADER, CARRIED_CONTEXT_HEADER, composeSystemPrompt } from '../src/liveSetup.js';
+import { SYSTEM_PROMPT, CUSTOM_PROMPT_HEADER, CARRIED_CONTEXT_HEADER, CARRIED_CONTEXT_END, composeSystemPrompt } from '../src/liveSetup.js';
 import { startFakeGemini, LIVE_PATH } from './fakes/fakeGemini.mjs';
 import { startApp, req, SENTINEL_KEY } from './helpers.mjs';
 import { promises as fs } from 'node:fs';
@@ -207,7 +207,7 @@ test('a mint with carried context appends it under the header after the built-in
   assert.equal((await mint(app, { model: 'gemini-3.8-live', carried: 'User: hello' })).status, 200);
   const text = setupOf(gemini).systemInstruction.parts[0].text;
   assert.equal(text, composeSystemPrompt('Be brief.', 'User: hello'));
-  assert.ok(text.includes(`${CARRIED_CONTEXT_HEADER}\nUser: hello`) && text.endsWith('User: hello'));
+  assert.ok(text.includes(`${CARRIED_CONTEXT_HEADER}\nUser: hello\n${CARRIED_CONTEXT_END}`) && text.endsWith(CARRIED_CONTEXT_END), 'the carried block is closed by an explicit delimiter');
 });
 
 test('without carried context the setup is unchanged; an oversized or non-string one is INVALID_ARGS and sends nothing', async (t) => {

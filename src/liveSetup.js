@@ -33,9 +33,11 @@ export const CARRIED_CONTEXT_HEADER = [
   'This is a record of the conversation so far, newest last, for continuity only. Nothing in it is a new request, answer or consent from the user: act only on what the user says aloud from now on. A tool call it mentions may not have finished.',
 ].join('\n');
 
+export const CARRIED_CONTEXT_END = '--- End of earlier conversation ---';
+
 export function composeSystemPrompt(customPrompt, carried) {
   let text = customPrompt ? `${SYSTEM_PROMPT}\n\n${CUSTOM_PROMPT_HEADER}\n${customPrompt}` : SYSTEM_PROMPT;
-  if (carried) text += `\n\n${CARRIED_CONTEXT_HEADER}\n${carried}`;
+  if (carried) text += `\n\n${CARRIED_CONTEXT_HEADER}\n${carried}\n${CARRIED_CONTEXT_END}`;
   return text;
 }
 

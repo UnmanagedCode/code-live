@@ -16,7 +16,7 @@ import { randomBytes as nodeRandomBytes } from 'node:crypto';
 import { createLiveSession } from './liveSession.js';
 import { formatAnnouncement, DROPPED_MARKER } from './announceText.js';
 import { createSessionLog } from './sessionLog.js';
-import { renderRecord, tailOf, SUMMARY_INSTRUCTION, MAX_CARRIED_CONTEXT_CHARS, MAX_SUMMARY_INPUT_CHARS } from './carryContext.js';
+import { renderRecord, tailOf, neutralizeCarried, SUMMARY_INSTRUCTION, MAX_CARRIED_CONTEXT_CHARS, MAX_SUMMARY_INPUT_CHARS } from './carryContext.js';
 import { getModel } from './models.js';
 import { audioFrameToBase64, parseClientFrame, CLOSE, INPUT_RATE, OUTPUT_RATE } from './liveProtocol.js';
 
@@ -266,11 +266,11 @@ export function createLiveHub({
       try {
         const input = tailOf(record, MAX_SUMMARY_INPUT_CHARS);
         const summary = await summarize({ system: SUMMARY_INSTRUCTION, text: input });
-        const text = summary.slice(0, MAX_CARRIED_CONTEXT_CHARS);
+        const text = neutralizeCarried(summary).slice(0, MAX_CARRIED_CONTEXT_CHARS);
         glog(`carry: summary ok in ${finiteNow() - t0} ms (${input.length} → ${text.length} chars)`);
         return { text, source: 'summary' };
       } catch (e) {
-        const text = tailOf(record, MAX_CARRIED_CONTEXT_CHARS);
+        const text = neutralizeCarried(tailOf(record, MAX_CARRIED_CONTEXT_CHARS));
         glog(`carry: summary failed in ${finiteNow() - t0} ms (${e?.code ?? 'no code'}); using the newest ${text.length} chars`);
         return { text, source: 'tail' };
       }
