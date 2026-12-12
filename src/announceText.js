@@ -57,3 +57,7 @@ export function formatAnnouncement(a) {
 // controlled the session. It must not start with the conductor-update prefix (it
 // is not a conductor), and asks only for reads.
 export const DROPPED_MARKER = (n) => `code-live notice: ${n} earlier conductor update(s) were dropped while no device controlled the session. Tell the user, and offer to read their conductors' newest messages.`;
+
+// Sent once when a new hub session first goes live, so Gemini says it is listening. Like DROPPED_MARKER it starts
+// with "code-live notice:", so it cannot pose as a conductor update.
+export const SESSION_START_NOTICE = 'code-live notice: new conversation started.';

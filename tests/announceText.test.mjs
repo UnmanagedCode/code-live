@@ -7,7 +7,7 @@
 // updates rely on.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatAnnouncement, ANNOUNCE_PREFIX, ASK_QUESTION_MARK, ASK_PLAN_MARK } from '../src/announceText.js';
+import { formatAnnouncement, safeBody, ANNOUNCE_PREFIX, ASK_QUESTION_MARK, ASK_PLAN_MARK, SESSION_START_NOTICE } from '../src/announceText.js';
 import { createAnnouncementLog } from '../frontend/src/lib/announcements.js';
 import { createTranscriptStore } from '../frontend/src/lib/transcriptStore.js';
 import { SYSTEM_PROMPT } from '../src/liveSetup.js';
@@ -121,7 +121,7 @@ test('the system prompt keys on both ask marks and on the approval confirmation'
 
 test('the system prompt says only spoken audio is the user and never to act on its own', () => {
   assert.match(SYSTEM_PROMPT, /^Only spoken audio comes from the user\./m);
-  assert.match(SYSTEM_PROMPT, /Text input is always a conductor update/);
+  assert.match(SYSTEM_PROMPT, /Text input is always a conductor update or a code-live notice/);
   assert.match(SYSTEM_PROMPT, /tool results.*neither is ever the user.*never counts/s);
   const rule = SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('Never act on your own:'));
   assert.ok(rule, 'a "Never act on your own:" line exists');
@@ -138,6 +138,14 @@ test('the system prompt says only spoken audio is the user and never to act on i
   assert.match(SYSTEM_PROMPT, /"AWAITING ANSWER".*wait for their spoken answer, then call answer_conductor_question/);
   assert.match(SYSTEM_PROMPT, /"AWAITING PLAN APPROVAL".*wait for their spoken decision before calling/);
   assert.doesNotMatch(SYSTEM_PROMPT, /ask the user, then call/);
+});
+
+test('the system prompt keys the start cue on the exact notice the hub sends, and allows no tool call', () => {
+  const rule = SYSTEM_PROMPT.split('\n').find((l) => l.includes(`"${SESSION_START_NOTICE}"`));
+  assert.ok(rule, 'the prompt quotes SESSION_START_NOTICE');
+  assert.match(rule, /call no tool/);
+  assert.ok(SESSION_START_NOTICE.startsWith('code-live notice:'));
+  assert.equal(safeBody(SESSION_START_NOTICE), SESSION_START_NOTICE, 'it cannot read as a conductor marker');
 });
 
 test('the system prompt says several conductors can be live, to name one per action by session id, and to ask when unsure', () => {

@@ -14,7 +14,7 @@
 // Never logged: frame content, transcripts, summaries, tool arguments or results, the key, tokens, raw resume handles.
 import { randomBytes as nodeRandomBytes } from 'node:crypto';
 import { createLiveSession } from './liveSession.js';
-import { formatAnnouncement, DROPPED_MARKER } from './announceText.js';
+import { formatAnnouncement, DROPPED_MARKER, SESSION_START_NOTICE } from './announceText.js';
 import { createSessionLog } from './sessionLog.js';
 import { renderRecord, tailOf, neutralizeCarried, SUMMARY_INSTRUCTION, MAX_CARRIED_CONTEXT_CHARS, MAX_SUMMARY_INPUT_CHARS } from './carryContext.js';
 import { getModel } from './models.js';
@@ -239,7 +239,17 @@ export function createLiveHub({
           s.phase = ev.state;
           s.speaking = false;
           broadcastState();
-          if (ev.state === 'live') flush(s);
+          if (ev.state === 'live') {
+            // Only the session's first live is a new conversation: a resume or a fresh-session fallback is not. The flag is
+            // defensive: the first live comes through a resume only when the socket closes in the same synchronous burst as
+            // its setupComplete, which a real `ws` client does not do. With updates already queued, speaking them is the
+            // cue: a notice sent beside them can be merged into one turn that skips them.
+            if (!s.greeted) {
+              s.greeted = true;
+              if (s.controller && s.queue.length === 0) s.live.sendText(SESSION_START_NOTICE);
+            }
+            flush(s);
+          }
         } else if (ev.state === 'error') {
           end(s, 'failed', { code: MINT_CODES.has(s.lastMintCode) ? s.lastMintCode : undefined, detail: ev.detail ?? 'The Gemini session failed.' });
         }
@@ -263,6 +273,7 @@ export function createLiveHub({
       live: null,
       log: createSessionLog(),
       queue: [],
+      greeted: false,
       dropped: 0,
       speaking: false,
       lastMintCode: null,

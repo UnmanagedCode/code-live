@@ -6,7 +6,8 @@
 // keeps the Gemini connection; a controller's socket loss keeps the session for
 // the grace period, while stop and a Gemini failure end it at once; a reclaim
 // (a takeover with keepPause:true) never lifts a mic pause, while any other
-// takeover resumes a paused mic. After every
+// takeover resumes a paused mic. A new session's first live sends Gemini one start notice
+// (so it says it is listening), never a resume, a fallback, a takeover or a joining device. After every
 // step that changes control, assertOneController checks every device's latest
 // state agrees and names at most one controller.
 import { test as nodeTest } from 'node:test';
@@ -14,7 +15,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { MODELS } from '../src/models.js';
-import { formatAnnouncement, DROPPED_MARKER } from '../src/announceText.js';
+import { formatAnnouncement, DROPPED_MARKER, SESSION_START_NOTICE } from '../src/announceText.js';
 import { CONTROLLER_GRACE_MS, AUDIO_BURST_BYTES, MAX_STARTS, START_WINDOW_MS, createLiveHub } from '../src/liveHub.js';
 import { IDLE_AFTER_MS } from '../src/liveSession.js';
 import { CARRIED_CONTEXT_HEADER, CARRIED_CONTEXT_END } from '../src/liveSetup.js';
@@ -104,7 +105,10 @@ async function startOn(gemini, d, others = [], model = MODEL) {
   const n = gemini.sessions.length;
   d.send({ type: 'start', model });
   for (const x of [d, ...others]) await x.json('state', isLiveState);
-  return gemini.session(n);
+  const sock = await gemini.session(n);
+  await waitFor(() => textMsgs(sock).includes(SESSION_START_NOTICE), { what: 'the start notice on a new session', timeoutMs: 3000 });
+  await sock.next((m) => m.realtimeInput?.text === SESSION_START_NOTICE);
+  return sock;
 }
 
 // Gemini frames reach every device in order: once each device has the marker, everything before it was handled.
@@ -578,11 +582,11 @@ test('a takeover unpauses the mic and speaks the updates queued meanwhile', asyn
   await b.json('state', (x) => x.session && !x.session.hasController);
   for (let i = 1; i <= 12; i++) app.deps.hub.announce(announcement(i));
   await barrier(s, [b]);
-  assert.deepEqual(textMsgs(s), [], 'nothing is spoken while no device controls the session');
+  assert.deepEqual(textMsgs(s), [SESSION_START_NOTICE], 'only the start notice: nothing is spoken while no device controls the session');
   await takeOver(b);
   assert.equal(b.lastState().session.micPaused, false, 'the new controller starts unpaused');
-  await waitFor(() => textMsgs(s).length === 11, { what: 'the drop note and the ten newest updates' });
-  assert.deepEqual(textMsgs(s), [DROPPED_MARKER(2), ...Array.from({ length: 10 }, (_, i) => formatAnnouncement(announcement(i + 3)))]);
+  await waitFor(() => textMsgs(s).length === 12, { what: 'the drop note and the ten newest updates' });
+  assert.deepEqual(textMsgs(s), [SESSION_START_NOTICE, DROPPED_MARKER(2), ...Array.from({ length: 10 }, (_, i) => formatAnnouncement(announcement(i + 3)))]);
   assert.equal(timers.pending(), 0, 'the takeover cleared the grace timer');
 });
 
@@ -937,7 +941,165 @@ test('a conductor update reaches every device with its id, session or not; only 
   const { type, ...payload } = seen[0];
   assert.equal(type, 'announce');
   assert.equal(spoken.realtimeInput.text, formatAnnouncement(payload));
-  assert.equal(textMsgs(s).length, 1, 'the update made before the session was not spoken');
+  assert.deepEqual(textMsgs(s), [SESSION_START_NOTICE, formatAnnouncement(payload)], 'the update made before the session was not spoken');
+});
+
+// --- start notice ---
+
+test("a new session's first live sends exactly one start notice when nothing is pending", async (t) => {
+  // Pins: the cue is sent once per new session, and only that.
+  const { gemini, connect } = await setup(t);
+  const a = await connect();
+  const s = await startOn(gemini, a);
+  await barrier(s, [a]);
+  assert.deepEqual(textMsgs(s), [SESSION_START_NOTICE]);
+});
+
+test("a conductor update queued while starting is spoken at first live instead of the start notice", async (t) => {
+  // Pins: with updates already waiting at first live there is no cue (the update is the cue, and a notice sent beside it
+  // can swallow it); the flag is still set, so a later Gemini resume sends no notice either.
+  const { gemini, app, connect, gate } = await setup(t);
+  const a = await connect();
+  gate.hold();
+  a.send({ type: 'start', model: MODEL });
+  await a.json('state', (x) => x.session?.phase === 'starting');
+  app.deps.hub.announce(announcement(1));
+  gate.release();
+  await a.json('state', isLiveState);
+  const s = await gemini.session(0);
+  await waitFor(() => textMsgs(s).length === 1, { what: 'the queued update' });
+  await barrier(s, [a]);
+  assert.deepEqual(textMsgs(s), [formatAnnouncement(announcement(1))]);
+  s.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
+  s.send({ goAway: { timeLeft: '1s' } });
+  await a.json('state', (x) => x.session?.phase === 'reconnecting');
+  const s1 = await gemini.session(1);
+  await a.json('state', isLiveState);
+  a.sendAudio(pcm(3200));
+  await s1.next((m) => m.realtimeInput?.audio);
+  assert.deepEqual(textMsgs(s1), []);
+});
+
+test("dropped updates pending at first live are spoken, drop note first, with no start notice", async (t) => {
+  // Regression check: drops pending at first live always come with a full queue; the drop note is spoken first and no notice is sent.
+  const { gemini, app, connect, gate } = await setup(t);
+  const a = await connect();
+  gate.hold();
+  a.send({ type: 'start', model: MODEL });
+  await a.json('state', (x) => x.session?.phase === 'starting');
+  for (let i = 1; i <= 12; i++) app.deps.hub.announce(announcement(i));
+  gate.release();
+  await a.json('state', isLiveState);
+  const s = await gemini.session(0);
+  await waitFor(() => textMsgs(s).length === 11, { what: 'the drop note and the ten newest updates' });
+  await barrier(s, [a]);
+  assert.equal(textMsgs(s)[0], DROPPED_MARKER(2));
+  assert.ok(!textMsgs(s).includes(SESSION_START_NOTICE));
+});
+
+test('no start notice for a viewer joining, a takeover or a Gemini resume', async (t) => {
+  // Pins: the cue marks only a genuinely new conversation.
+  const { gemini, connect } = await setup(t);
+  const a = await connect();
+  const s0 = await startOn(gemini, a);
+  const c = await connect();
+  await c.json('catchup');
+  const b = await connect();
+  await b.json('catchup');
+  await takeOver(b);
+  await barrier(s0, [a, b, c]);
+  assert.deepEqual(textMsgs(s0), [SESSION_START_NOTICE]);
+  s0.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
+  s0.send({ goAway: { timeLeft: '1s' } });
+  await b.json('state', (x) => x.session?.phase === 'reconnecting');
+  const s1 = await gemini.session(1);
+  await b.json('state', isLiveState);
+  b.sendAudio(pcm(3200));
+  await s1.next((m) => m.realtimeInput?.audio);
+  assert.deepEqual(textMsgs(s1), [], 'the resumed socket got no notice');
+});
+
+test('no start notice after a rejected resume handle opens a fresh Gemini session', async (t) => {
+  // Pins: the fresh-session fallback continues the conversation and is not greeted again.
+  const { gemini, a, s0 } = await talked(t);
+  gemini.setResumeRejection(NOT_FOUND);
+  s0.close(1011, 'recycle');
+  await a.json('state', (x) => x.session?.phase === 'reconnecting');
+  await a.json('state', isLiveState);
+  const s1 = await gemini.session(1);
+  a.sendAudio(pcm(3200));
+  await s1.next((m) => m.realtimeInput?.audio);
+  assert.deepEqual(textMsgs(s1), []);
+});
+
+test('a session that first goes live with no controller sends no start notice, nor after a takeover', async (t) => {
+  // Pins: the documented no-controller edge.
+  const { gemini, connect, gate } = await setup(t);
+  const a = await connect();
+  const b = await connect();
+  gate.hold();
+  a.send({ type: 'start', model: MODEL });
+  await b.json('state', (x) => x.session?.phase === 'starting');
+  a.ws.terminate();
+  await b.json('state', (x) => x.session && !x.session.hasController);
+  gate.release();
+  await b.json('state', isLiveState);
+  const s = await gemini.session(0);
+  await takeOver(b);
+  await barrier(s, [b]);
+  assert.deepEqual(textMsgs(s), []);
+  // The flag was set at that first live: a later Gemini resume (a new `live`) must not greet either.
+  s.send({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } });
+  s.send({ goAway: { timeLeft: '1s' } });
+  await b.json('state', (x) => x.session?.phase === 'reconnecting');
+  const s1 = await gemini.session(1);
+  await b.json('state', isLiveState);
+  b.sendAudio(pcm(3200));
+  await s1.next((m) => m.realtimeInput?.audio);
+  assert.deepEqual(textMsgs(s1), []);
+});
+
+// A socket double: the first socket's setupComplete, a resumption handle and a close arrive in one synchronous burst.
+function burstSockets() {
+  const sockets = [];
+  class Sock {
+    readyState = 1;
+    bufferedAmount = 0;
+    listeners = {};
+    sent = [];
+    constructor() { this.burst = sockets.length === 0; sockets.push(this); queueMicrotask(() => this.emit('open', {})); }
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+    emit(type, ev) { for (const fn of this.listeners[type] ?? []) fn(ev); }
+    send(d) {
+      const m = JSON.parse(d);
+      this.sent.push(m);
+      if (!m.setup) return;
+      this.emit('message', { data: '{"setupComplete":{}}' });
+      if (!this.burst) return;
+      this.emit('message', { data: JSON.stringify({ sessionResumptionUpdate: { newHandle: 'h1', resumable: true } }) });
+      this.readyState = 3;
+      this.emit('close', { code: 1011, reason: 'gone' });
+    }
+    close() { this.readyState = 3; }
+    texts() { return this.sent.filter((m) => m.realtimeInput?.text !== undefined).map((m) => m.realtimeInput.text); }
+  }
+  return { Sock, sockets };
+}
+
+test('a first connect that reaches live through a resume still gets the start notice, once, on the resumed socket', async (t) => {
+  // Pins: the greeting follows the session's first live, not the `starting` phase: when the first socket closes in the
+  // burst of its setupComplete the hub sees reconnecting then live, and that live is still the first one.
+  const { Sock, sockets } = burstSockets();
+  const { connect } = await setup(t, { live: { WebSocketImpl: Sock } });
+  const a = await connect();
+  a.send({ type: 'start', model: MODEL });
+  await a.json('state', (x) => x.session?.phase === 'reconnecting');
+  await a.json('state', isLiveState);
+  await waitFor(() => sockets.length === 2 && sockets[1].texts().length > 0, { what: 'the notice on the resumed socket' });
+  a.sendAudio(pcm(3200));
+  await waitFor(() => sockets[1].sent.some((m) => m.realtimeInput?.audio), { what: 'controller audio on the resumed socket' });
+  assert.deepEqual(sockets[0].texts(), []);
+  assert.deepEqual(sockets[1].texts(), [SESSION_START_NOTICE]);
 });
 
 // --- lazy reconnect and the fresh-session fallback ---
