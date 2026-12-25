@@ -5,14 +5,22 @@
 // and follows a newer epoch until confirmed; the mic captures and PCM goes out
 // only while this page controls a live session; model audio plays only on the
 // controller; losing control silences the page synchronously; a dropped socket
-// silences the page and, on reconnect, takes back a controller-less session it
-// controlled (keeping a mic pause: the reclaim sends keepPause:true); Stop and the mic toggle come only from the controller; errors and
-// endings land in the store and the transcript; one EventSource feeds the host
-// link and conductor updates.
+// silences the page and, on reconnect, takes back the session it controlled
+// without a prompt only where the epoch shows that no other device's control
+// can be displaced, sending a refused reclaim again when the step to the next
+// `state` still shows that (keeping a mic pause: the reclaim sends
+// keepPause:true), and not after a Stop that went unanswered; Stop and the mic
+// toggle come only from the controller; errors and endings land in the store
+// and the transcript; one EventSource feeds the host link and conductor
+// updates. The reclaim is also run against the real live hub, so the page and
+// the backend agree on the rule, frame order included.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { createAppController } from '../frontend/src/lib/controller.js';
 import { settingsLocked, micButtonView } from '../frontend/src/lib/controls.js';
+import { createLiveHub } from '../src/liveHub.js';
+import { MODELS as HUB_MODELS } from '../src/models.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
 const entriesOf = (tr) => tr.getIds().map((id) => tr.getEntry(id));
@@ -288,33 +296,228 @@ test('a dropped socket silences the page and clears the session; a reconnect rec
   await until(() => t.nodes.length === 2, 'mic restarted');
 });
 
+// Invariant: a paused mic sends no audio through a reclaim, and the reclaim asks the backend to keep the pause.
 test('a paused page that reclaims after a blip stays paused and sends no mic audio', async () => {
-  const t = await build();
-  await control(t);
-  t.state(session({ micPaused: true }), 'controller');
-  t.ws().drop();
-  t.retries.shift()();
-  t.open(session({ epoch: 2, hasController: false, micPaused: true, graceRemainingMs: 80_000 }));
-  assert.deepEqual(t.ws().frames(), [{ type: 'takeover', sessionId: 's1', epoch: 2, keepPause: true }]);
-  assert.equal(t.get().micPaused, true);
-  t.state(session({ epoch: 3, micPaused: true }), 'controller');
-  await until(() => t.nodes.length === 2 && t.nodes[1].port.onmessage, 'mic restarted');
-  micChunk(t);
-  assert.deepEqual(t.ws().audio(), []);
-  assert.equal(t.get().micPaused, true);
-  const view = micButtonView(t.get());
-  assert.deepEqual([view.shown, view.pressed], [true, true]);
-});
-
-test('a reconnect does not reclaim a session that has a controller, another session, or one this page only viewed', async () => {
-  for (const [after, viewedOnly] of [[session({ epoch: 2 }), false], [session({ id: 's2', hasController: false }), false], [session({ epoch: 2, hasController: false }), true]]) {
+  for (const first of [{ epoch: 1, hasController: true }, { epoch: 2, hasController: false }]) {
     const t = await build();
-    if (viewedOnly) t.open(session()); else await control(t);
+    await control(t);
+    t.state(session({ micPaused: true }), 'controller');
     t.ws().drop();
     t.retries.shift()();
-    t.open(after);
-    t.state(session({ epoch: 9, hasController: false }));
-    assert.deepEqual(t.ws().frames(), [], JSON.stringify(after));
+    t.open(session({ ...first, micPaused: true }));
+    assert.deepEqual(t.ws().frames(), [{ type: 'takeover', sessionId: 's1', epoch: first.epoch, keepPause: true }]);
+    assert.equal(t.get().micPaused, true);
+    t.state(session({ epoch: first.epoch + 1, micPaused: true }), 'controller');
+    await until(() => t.nodes.length === 2 && t.nodes[1].port.onmessage, 'mic restarted');
+    micChunk(t);
+    assert.deepEqual(t.ws().audio(), []);
+    assert.equal(t.get().micPaused, true);
+    const view = micButtonView(t.get());
+    assert.deepEqual([view.shown, view.pressed], [true, true]);
+  }
+});
+
+function reconnect(t, first) {
+  t.ws().drop();
+  t.retries.shift()();
+  t.open(first);
+}
+
+// Invariant: a `takeover` is sent only where no other device's control can be displaced.
+test('the epoch decides what a reconnect takes back', async () => {
+  // `moved` is counted from the claim's epoch.
+  const rows = [
+    { sent: false, moved: 0, hasController: true, take: true },
+    { sent: false, moved: 0, hasController: false, take: true },
+    { sent: false, moved: 1, hasController: false, take: true },
+    { sent: false, moved: 1, hasController: true, take: false },
+    { sent: false, moved: 2, hasController: false, take: false },
+    { sent: false, moved: 2, hasController: true, take: false },
+    { sent: false, moved: 3, hasController: false, take: false },
+    { sent: false, moved: 0, hasController: false, id: 's2', take: false },
+    { sent: true, moved: 0, hasController: true, take: true },
+    { sent: true, moved: 0, hasController: false, take: true },
+    { sent: true, moved: 1, hasController: false, take: true },
+    { sent: true, moved: 1, hasController: true, take: false },
+    { sent: true, moved: 2, hasController: false, take: true },
+    { sent: true, moved: 2, hasController: true, take: false },
+    { sent: true, moved: 3, hasController: false, take: false },
+    { sent: true, moved: 0, hasController: false, id: 's2', take: false },
+    { viewedOnly: true, sent: false, moved: 0, hasController: true, take: false },
+    { viewedOnly: true, sent: false, moved: 1, hasController: false, take: false },
+  ];
+  for (const row of rows) {
+    const label = JSON.stringify(row);
+    const t = await build();
+    if (row.viewedOnly) t.open(session()); else await control(t);
+    let base = 1;
+    if (row.sent) {
+      base = 2;
+      reconnect(t, session({ epoch: base, hasController: false }));
+      assert.equal(t.ws().frames().length, 1, `an unanswered reclaim: ${label}`);
+    }
+    const epoch = base + row.moved;
+    const id = row.id ?? 's1';
+    reconnect(t, session({ id, epoch, hasController: row.hasController }));
+    assert.deepEqual(t.ws().frames(), row.take ? [{ type: 'takeover', sessionId: id, epoch, keepPause: true }] : [], label);
+    if (row.take) continue;
+    t.state(session({ epoch: base, hasController: false }));
+    assert.deepEqual(t.ws().frames(), [], `a later state: ${label}`);
+    reconnect(t, session({ epoch: base, hasController: false }));
+    assert.deepEqual(t.ws().frames(), [], `the claim is dropped: ${label}`);
+  }
+});
+
+// Invariant: the backend dropping the page's old socket does not cost the page its control.
+test('a reclaim refused because the old socket was dropped is sent again at the new epoch', async () => {
+  const t = await build();
+  await control(t);
+  reconnect(t, session({ epoch: 1, hasController: true }));
+  t.ws().server({ type: 'error', code: 'STALE_TAKEOVER', message: 'stale' });
+  t.state(session({ epoch: 2, hasController: false }));
+  assert.deepEqual(t.ws().frames(), [1, 2].map((epoch) => ({ type: 'takeover', sessionId: 's1', epoch, keepPause: true })));
+  assert.deepEqual([t.get().confirm, t.get().pending], [null, 'takeover']);
+  assert.ok(!entriesOf(t.c.transcript).some((e) => e.body === 'Another device took control first.'));
+  t.state(session({ epoch: 3 }), 'controller');
+  assert.deepEqual([t.get().pending, t.get().role], [null, 'controller']);
+});
+
+// Invariant: a reclaim that lost to another device is not repeated.
+test('a reclaim refused because another device won ends in viewing', async () => {
+  const t = await build();
+  await control(t);
+  reconnect(t, session({ epoch: 2, hasController: false }));
+  t.ws().server({ type: 'error', code: 'STALE_TAKEOVER', message: 'stale' });
+  t.state(session({ epoch: 3 }));
+  assert.equal(t.ws().frames().length, 1);
+  assert.deepEqual([t.get().pending, t.get().role], [null, 'viewer']);
+});
+
+// Invariant: the claim lasts until a `state` judges it.
+test('a socket that closes before its first state keeps the claim', async () => {
+  const t = await build();
+  await control(t);
+  t.ws().drop();
+  t.retries.shift()();
+  t.ws().open();
+  reconnect(t, session({ epoch: 2, hasController: false }));
+  assert.deepEqual(t.ws().frames(), [{ type: 'takeover', sessionId: 's1', epoch: 2, keepPause: true }]);
+});
+
+// Invariant: the page does not reopen the mic on a session the user stopped.
+test('a Stop lost with its socket is not followed by a reclaim', async () => {
+  for (const first of [{ epoch: 1, hasController: true }, { epoch: 2, hasController: false }]) {
+    const t = await build();
+    await control(t);
+    t.c.stop();
+    reconnect(t, session(first));
+    assert.deepEqual(t.ws().frames(), [], JSON.stringify(first));
+  }
+});
+
+// The real hub, joined to pages over links whose frames wait until delivered. A link's two ends close separately:
+// the backend goes on counting a socket the page has lost.
+function liveBackend(t) {
+  const hub = createLiveHub({
+    mintToken: () => new Promise(() => {}), // the session stays `starting`, which is enough for control
+    timers: { setTimeout: () => ({}), clearTimeout: () => {} },
+    log: () => {},
+  });
+  t.after(() => hub.closeAll());
+  const links = [];
+  const flush = (queue) => { while (queue.length > 0) queue.shift()(); };
+  // Attaches the page's newest socket.
+  function connect(page) {
+    const socket = page.ws();
+    const link = { up: [], down: [], server: new EventEmitter() };
+    link.server.readyState = 1;
+    link.server.send = (data) => { link.down.push(() => socket.server(JSON.parse(data))); };
+    link.server.close = () => { link.down.push(() => socket.drop()); };
+    const record = socket.send.bind(socket);
+    socket.send = (data) => {
+      record(data);
+      const binary = typeof data !== 'string';
+      link.up.push(() => link.server.emit('message', Buffer.from(data), binary));
+    };
+    links.push(link);
+    socket.open();
+    hub.attach(link.server);
+    return link;
+  }
+  function deliver() {
+    while (links.some((l) => l.up.length + l.down.length > 0)) {
+      for (const l of links) { flush(l.down); flush(l.up); }
+    }
+  }
+  const dropPage = (page) => { page.ws().drop(); page.retries.shift()(); };
+  const closeServer = (link) => { link.server.readyState = 3; link.server.emit('close', 1006); };
+  return { connect, deliver, flush, dropPage, closeServer };
+}
+
+const buildPage = () => build({ routes: { 'GET api/models': () => ({ ok: true, status: 200, json: async () => ({ models: HUB_MODELS }) }) } });
+
+async function startOn(backend) {
+  const page = await buildPage();
+  const link = backend.connect(page);
+  backend.deliver();
+  page.c.start();
+  backend.deliver();
+  assert.deepEqual([page.get().role, page.get().session.epoch], ['controller', 1]);
+  return { page, link };
+}
+
+// Invariant: against the real hub, a page back before its old socket is dropped controls the session, and stays so.
+test('real hub: a reconnect while the old socket is still counted takes control back', async (t) => {
+  const backend = liveBackend(t);
+  const { page, link: old } = await startOn(backend);
+  backend.dropPage(page);
+  backend.connect(page);
+  backend.deliver();
+  assert.deepEqual([page.get().role, page.get().session.epoch], ['controller', 2]);
+  backend.closeServer(old);
+  backend.deliver();
+  assert.deepEqual([page.get().role, page.get().session.epoch], ['controller', 2]);
+});
+
+// Invariant: against the real hub, the old socket dropped while the reclaim is on the wire still ends in control.
+test('real hub: the old socket closing while the takeover is in flight still ends in control', async (t) => {
+  const backend = liveBackend(t);
+  const { page, link: old } = await startOn(backend);
+  backend.dropPage(page);
+  const link = backend.connect(page);
+  backend.flush(link.down);
+  assert.equal(link.up.length, 1, 'the takeover is queued');
+  backend.closeServer(old);
+  backend.deliver();
+  assert.deepEqual([page.get().role, page.get().session.epoch, page.get().pending], ['controller', 3, null]);
+});
+
+// Invariant: against the real hub, only the device that controlled last takes back, whichever returns first.
+test('real hub: after another tab took over and both dropped, that tab ends in control', async (t) => {
+  for (const order of ['AB', 'BA']) {
+    const backend = liveBackend(t);
+    const { page: a, link: oldA } = await startOn(backend);
+    const b = await buildPage();
+    const oldB = backend.connect(b);
+    backend.deliver();
+    backend.dropPage(a);
+    b.c.requestTakeover();
+    b.c.confirmTakeover();
+    backend.deliver();
+    assert.equal(b.get().role, 'controller', order);
+    backend.dropPage(b);
+    for (const name of order) {
+      backend.connect(name === 'A' ? a : b);
+      backend.deliver();
+    }
+    assert.deepEqual([a.get().role, b.get().role], ['viewer', 'controller'], order);
+    const sent = () => [a.ws().frames().length, b.ws().frames().length];
+    const before = sent();
+    backend.closeServer(oldA);
+    backend.closeServer(oldB);
+    backend.deliver();
+    assert.deepEqual(sent(), before, order);
+    assert.deepEqual([a.get().role, b.get().role], ['viewer', 'controller'], order);
   }
 });
 
