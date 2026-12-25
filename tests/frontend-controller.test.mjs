@@ -368,12 +368,15 @@ test('the epoch decides what a reconnect takes back', async () => {
   }
 });
 
-// Invariant: the backend dropping the page's old socket does not cost the page its control.
+// Invariant: the backend dropping the page's old socket does not cost the page its control, and no Take over is
+// offered while the reclaim runs.
 test('a reclaim refused because the old socket was dropped is sent again at the new epoch', async () => {
   const t = await build();
   await control(t);
   reconnect(t, session({ epoch: 1, hasController: true }));
+  t.state(session({ epoch: 2, hasController: false }));
   t.ws().server({ type: 'error', code: 'STALE_TAKEOVER', message: 'stale' });
+  assert.equal(t.get().pending, 'takeover', 'no Take over between the refusal and the state that judges it');
   t.state(session({ epoch: 2, hasController: false }));
   assert.deepEqual(t.ws().frames(), [1, 2].map((epoch) => ({ type: 'takeover', sessionId: 's1', epoch, keepPause: true })));
   assert.deepEqual([t.get().confirm, t.get().pending], [null, 'takeover']);
@@ -382,13 +385,28 @@ test('a reclaim refused because the old socket was dropped is sent again at the 
   assert.deepEqual([t.get().pending, t.get().role], [null, 'controller']);
 });
 
-// Invariant: a reclaim that lost to another device is not repeated.
+// Invariant: a reclaim that lost to another device is not repeated, is pending until judged so, and adds no line.
 test('a reclaim refused because another device won ends in viewing', async () => {
   const t = await build();
   await control(t);
   reconnect(t, session({ epoch: 2, hasController: false }));
-  t.ws().server({ type: 'error', code: 'STALE_TAKEOVER', message: 'stale' });
   t.state(session({ epoch: 3 }));
+  t.ws().server({ type: 'error', code: 'STALE_TAKEOVER', message: 'stale' });
+  assert.equal(t.get().pending, 'takeover');
+  t.state(session({ epoch: 3 }));
+  assert.equal(t.ws().frames().length, 1);
+  assert.deepEqual([t.get().pending, t.get().role], [null, 'viewer']);
+  assert.ok(!entriesOf(t.c.transcript).some((e) => e.body === 'Another device took control first.'));
+});
+
+// Invariant: a refused reclaim was not accepted, so two steps on may mean another device had control.
+test('after a refusal, two steps on with no controller is not taken', async () => {
+  const t = await build();
+  await control(t);
+  reconnect(t, session({ epoch: 2, hasController: false }));
+  t.state(session({ epoch: 4, hasController: false }));
+  t.ws().server({ type: 'error', code: 'STALE_TAKEOVER', message: 'stale' });
+  t.state(session({ epoch: 4, hasController: false }));
   assert.equal(t.ws().frames().length, 1);
   assert.deepEqual([t.get().pending, t.get().role], [null, 'viewer']);
 });
@@ -413,6 +431,17 @@ test('a Stop lost with its socket is not followed by a reclaim', async () => {
     reconnect(t, session(first));
     assert.deepEqual(t.ws().frames(), [], JSON.stringify(first));
   }
+});
+
+// Invariant: a Stop suppresses the reclaim only until a `state` answers it.
+test('a session after a stopped one is reclaimed', async () => {
+  const t = await build();
+  await control(t);
+  t.c.stop();
+  t.state(null);
+  t.state(session({ id: 's2' }), 'controller');
+  reconnect(t, session({ id: 's2', epoch: 2, hasController: false }));
+  assert.deepEqual(t.ws().frames(), [{ type: 'takeover', sessionId: 's2', epoch: 2, keepPause: true }]);
 });
 
 // The real hub, joined to pages over links whose frames wait until delivered. A link's two ends close separately:

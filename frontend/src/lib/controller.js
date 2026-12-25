@@ -152,6 +152,8 @@ export function createAppController({
       claim = { sessionId: session.id, epoch: session.epoch, sent: true };
       store.set({ pending: 'takeover' });
       channel.send({ type: 'takeover', sessionId: session.id, epoch: session.epoch, keepPause: true });
+    } else if (judge && held && pending === 'takeover') {
+      store.set({ pending: null }); // the refused reclaim is given up
     }
     judge = false;
     // The mic starts once Gemini is live, and keeps running through a resume.
@@ -165,10 +167,10 @@ export function createAppController({
         store.set({ pending: null, ...(typeof frame.sessionId === 'string' && Number.isSafeInteger(frame.epoch) ? { confirm: { sessionId: frame.sessionId, epoch: frame.epoch } } : {}) });
         break;
       case 'STALE_TAKEOVER':
+        // A refused reclaim stays pending until the `state` that follows judges it again; only a confirmed takeover reports it.
+        if (claim) { claim.sent = false; judge = true; break; }
         store.set({ pending: null });
-        // A refused reclaim is judged again on the `state` that follows; only a confirmed takeover reports it.
-        if (claim) { claim.sent = false; judge = true; }
-        else transcript.add('status', 'Another device took control first.');
+        transcript.add('status', 'Another device took control first.');
         break;
       case 'NO_SESSION':
         store.set({ pending: null });
