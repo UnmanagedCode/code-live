@@ -25,6 +25,18 @@ const BLOCKED = new Set(['NotAllowedError', 'SecurityError']);
  * @typedef {import('./controls.js').Pending} Pending
  */
 
+// Whether `claim` may take `session` without displacing another device. The backend moves the epoch only when it
+// loses a controller or accepts a takeover, so the steps since the claim's epoch say who had control.
+/**
+ * @param {{ sessionId: string, epoch: number, sent: boolean }} claim
+ * @param {Session} session
+ */
+function mayTake(claim, session) {
+  const moved = session.epoch - claim.epoch;
+  return session.id === claim.sessionId
+    && (moved === 0 || (!session.hasController && (moved === 1 || (moved === 2 && claim.sent))));
+}
+
 /**
  * @param {{
  *   fetchImpl?: typeof fetch,
@@ -69,9 +81,11 @@ export function createAppController({
 
   let audioCtx = null;
   let player = null;
-  // The session this page controlled when its socket dropped: taken back on reconnect if nobody else has.
-  let reclaim = null;
-  let firstState = false; // the next `state` is the first of a (re)opened socket
+  // The session this page may take back without asking: the epoch it last controlled, or the one its last
+  // reclaim named. `sent`: that reclaim is unanswered, so it may have been accepted.
+  let claim = /** @type {{ sessionId: string, epoch: number, sent: boolean } | null} */ (null);
+  let judge = false; // the next `state` judges the claim: a socket's first, or the one after a refused reclaim
+  let stopSent = false; // Stop was pressed and no `state` has answered it: a drop now must not reopen the mic
 
   const channel = createLiveChannel({ WebSocketImpl, ...(liveUrl ? { url: liveUrl } : {}), ...(channelTimers ? { timers: channelTimers } : {}) });
   const announcements = createAnnouncementLog(transcript);
@@ -131,12 +145,17 @@ export function createAppController({
     else if (confirm && session) confirm = { sessionId: session.id, epoch: session.epoch };
     store.set({ session, role, pending, confirm, micPaused: session?.micPaused ?? false, ...(session ? {} : { micBlocked: false }) });
 
-    if (firstState) {
-      firstState = false;
-      const id = reclaim;
-      reclaim = null;
-      if (session && session.id === id && !session.hasController) channel.send({ type: 'takeover', sessionId: session.id, epoch: session.epoch, keepPause: true });
+    if (!isController) stopSent = false;
+    const held = claim;
+    if (judge || isController || !session) claim = null;
+    if (judge && held && session && mayTake(held, session)) {
+      claim = { sessionId: session.id, epoch: session.epoch, sent: true };
+      store.set({ pending: 'takeover' });
+      channel.send({ type: 'takeover', sessionId: session.id, epoch: session.epoch, keepPause: true });
+    } else if (judge && held && pending === 'takeover') {
+      store.set({ pending: null }); // the refused reclaim is given up
     }
+    judge = false;
     // The mic starts once Gemini is live, and keeps running through a resume.
     if (live() && session?.phase === 'live' && !mic.active && audioCtx) mic.start();
   }
@@ -148,6 +167,8 @@ export function createAppController({
         store.set({ pending: null, ...(typeof frame.sessionId === 'string' && Number.isSafeInteger(frame.epoch) ? { confirm: { sessionId: frame.sessionId, epoch: frame.epoch } } : {}) });
         break;
       case 'STALE_TAKEOVER':
+        // A refused reclaim stays pending until the `state` that follows judges it again; only a confirmed takeover reports it.
+        if (claim) { claim.sent = false; judge = true; break; }
         store.set({ pending: null });
         transcript.add('status', 'Another device took control first.');
         break;
@@ -163,12 +184,12 @@ export function createAppController({
   channel.onState((ch) => {
     if (ch === 'down') {
       const { role, session } = store.get();
-      if (role === 'controller' && session) reclaim = session.id;
+      if (role === 'controller' && session && !stopSent) claim = { sessionId: session.id, epoch: session.epoch, sent: false };
       silence();
       store.set({ channel: ch, session: null, role: 'viewer', pending: null, confirm: null });
       return;
     }
-    if (ch === 'open') firstState = true;
+    if (ch === 'open') judge = true;
     store.set({ channel: ch });
   });
   channel.on('state', onState);
@@ -231,7 +252,7 @@ export function createAppController({
 
     stop() {
       const { role, session } = store.get();
-      if (role === 'controller' && session) channel.send({ type: 'stop' });
+      if (role === 'controller' && session && channel.send({ type: 'stop' })) stopSent = true;
     },
 
     toggleMic() {
