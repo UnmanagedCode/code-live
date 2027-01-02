@@ -24,8 +24,8 @@ Before your first Start, open Settings at the bottom of the page, paste your Gem
 
 ## Good to know
 
-- **Needs:** Node.js 22.12 or later, and your own Gemini API key. The microphone needs `https` or `localhost`.
+- **Needs:** your own Gemini API key. The microphone needs `https` or `localhost`.
 - **Data:** your microphone audio, what Gemini reads from conductors, and your custom instructions go to Google's Gemini API. Google's terms for your key's tier apply.
-- **Key and access:** only the account running cc can read the key file. The page has no sign-in, and neither does cc: anyone who can open cc can start, take over or stop a session.
+- **Key and access:** only the account running cc can read the key file. cc has no sign-in, and neither does this plugin: anyone who can open cc can start, take over or stop a session.
 - **Permissions:** conductors Gemini creates, or whose plan you approve, run every tool without asking.
 - **One conversation:** one session at a time, shared across devices. While your page controls it, the microphone stays open even after you leave the Live view. **Pause mic** stops your audio going to Google, but the mic indicator stays on and conductor updates still go to Gemini. Stop, a handoff, the session ending or closing the page releases the mic.
