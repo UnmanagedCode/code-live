@@ -81,7 +81,7 @@ The catalog, per-model settings and the picker hints (the `hint` field) live in 
 | `send_to_conductor` | `session` (id or exact title), `text` | prompts that conductor over the host `/ws` and announces its replies |
 | `read_conductor_messages` | `session`, optional `count` (1–10), `before`, `messageKey`, `part` | the latest assistant message with the plan or questions its turn ended on, each cut at `MAX_TEXT` (`src/hostEvents.js`) and marked `truncated` when cut, with a `messageKey`; `count` returns exactly that many, `before` the ones before a key; with `messageKey` it returns that message whole, in parts of `PART_CHARS`, `part` from 1. Reads the events route only. Never starts announcing it |
 | `answer_conductor_question` | `session`, `answers` (one `{choices?, text?, note?}` per question, in order) | answers the named conductor's pending question; choices are option numbers or words, mapped to the exact option labels |
-| `approve_conductor_plan` | `session`, `confirmed` (must be `true`), optional `feedback` | approves the named conductor's pending plan, which switches it to `bypassPermissions` |
+| `approve_conductor_plan` | `session`, `confirmed` (must be `true`), optional `feedback` | approves the named conductor's pending plan, which switches it to `act` |
 | `reject_conductor_plan` | `session`, optional `feedback` | rejects the named conductor's pending plan; the conductor stays in plan mode and revises it |
 
 Shapes and error codes: [docs/protocol.md](docs/protocol.md).

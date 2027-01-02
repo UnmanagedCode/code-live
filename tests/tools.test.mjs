@@ -95,7 +95,7 @@ test('create ensures .conduct, spawns a conductor and starts announcing it', asy
   const { host, app } = await setup(t);
   const r = await callTool(app, 'create_conductor_session');
   assert.deepEqual(host.requests.map((q) => `${q.method} ${q.url}`), ['POST /api/projects/.conduct/ensure', 'POST /api/instances']);
-  assert.deepEqual(host.requests[1].body, { project: '.conduct', role: 'conductor', mode: 'bypassPermissions' });
+  assert.deepEqual(host.requests[1].body, { project: '.conduct', role: 'conductor', mode: 'act' });
   assert.equal(r.ok, true);
   assert.deepEqual(r, { ok: true, session: { sessionId: 'new-conductor-1', title: 'Untitled conductor', status: 'spawning', lastResponseAt: null } });
   assert.deepEqual(app.deps.state.get(), { watched: { 'new-conductor-1': { lastHandledTurnSeq: -1, lastHandledMsgId: null, lastHandledAskId: null } } });
@@ -506,7 +506,7 @@ async function askSetup(t, kind, opts = {}) {
 
 test('answer maps spoken choices to exact labels and sends them under the row sessionId', async (t) => {
   const { host, app } = await askSetup(t, 'question');
-  host.setMcp('answer_question', () => mcpOk({ sessionId: 's-a', mode: 'bypassPermissions', sentText: 'answers' }));
+  host.setMcp('answer_question', () => mcpOk({ sessionId: 's-a', mode: 'act', sentText: 'answers' }));
   const r = await callTool(app, 'answer_conductor_question', { session: 'cond-a', answers: [{ choices: ['sqlite'] }, { choices: ['1', 'test'], note: 'fast' }] });
   assert.deepEqual(called(host, 'answer_question').map((c) => c.arguments), [
     { sessionId: 's-a', answers: [{ option: 'SQLite' }, { options: ['Lint', 'Test'], note: 'fast' }] },
@@ -617,11 +617,11 @@ test('approve without confirmed:true makes no host call of any kind', async (t) 
 // then makes exactly one /mcp call, the write.
 test('approve calls approve_plan after confirming a tool plan ask and its plan event', async (t) => {
   const { host, app } = await askSetup(t, 'plan');
-  host.setMcp('approve_plan', () => mcpOk({ sessionId: 's-a', mode: 'bypassPermissions', sentText: 'Approved.' }));
+  host.setMcp('approve_plan', () => mcpOk({ sessionId: 's-a', mode: 'act', sentText: 'Approved.' }));
   const r = await callTool(app, 'approve_conductor_plan', { session: 'cond-a', confirmed: true, feedback: 'go ahead' });
   assert.deepEqual(host.mcpCalls.map((c) => [c.name, c.arguments]), [['approve_plan', { sessionId: 's-a', feedback: 'go ahead' }]]);
   assert.equal(r.ok, true);
-  assert.deepEqual([r.sessionId, r.title, r.mode, r.delivered], ['cond-a', 'Alpha plan', 'bypassPermissions', true]);
+  assert.deepEqual([r.sessionId, r.title, r.mode, r.delivered], ['cond-a', 'Alpha plan', 'act', true]);
   assert.match(r.note, /without permission prompts/);
   await callTool(app, 'approve_conductor_plan', { session: 'cond-a', confirmed: true });
   assert.deepEqual(called(host, 'approve_plan')[1].arguments, { sessionId: 's-a' });
@@ -717,7 +717,7 @@ test('approving or rejecting one conductor never touches another that is also wa
   host.finishAsk('cond-a', { kind: 'plan', plan: 'Plan A', planPath: '/plans/a.md', frames: false });
   host.finishAsk('cond-b', { kind: 'plan', plan: 'Plan B', planPath: '/plans/b.md', frames: false });
   host.mcpCalls.length = 0;
-  host.setMcp('approve_plan', (args) => mcpOk({ sessionId: args.sessionId, mode: 'bypassPermissions', sentText: 'ok' }));
+  host.setMcp('approve_plan', (args) => mcpOk({ sessionId: args.sessionId, mode: 'act', sentText: 'ok' }));
   host.setMcp('reject_plan', (args) => mcpOk({ sessionId: args.sessionId, mode: 'plan', sentText: 'no' }));
   assert.equal((await callTool(app, 'approve_conductor_plan', { session: 'cond-a', confirmed: true })).sessionId, 'cond-a');
   assert.deepEqual(host.mcpCalls.map((c) => [c.name, c.arguments.sessionId]), [['approve_plan', 's-a']]);

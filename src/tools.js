@@ -79,7 +79,7 @@ export const DECLARATIONS = [
   },
   {
     name: 'approve_conductor_plan',
-    description: 'Approve the plan the named conductor is waiting on. Approving switches the conductor to bypassPermissions, so it then runs every tool without asking. Call it only after the user explicitly said yes to your read-back of the plan and of that consequence, and then pass confirmed true.',
+    description: 'Approve the plan the named conductor is waiting on. Approving switches the conductor to act, so it then runs every tool without asking. Call it only after the user explicitly said yes to your read-back of the plan and of that consequence, and then pass confirmed true.',
     parameters: {
       type: 'OBJECT',
       properties: {

@@ -380,7 +380,7 @@ export function createConductorService({ api, link, announcer, hostMcp }) {
       };
     },
 
-    // Approval switches the conductor to bypassPermissions, so it needs an
+    // Approval switches the conductor to act, so it needs an
     // explicit `confirmed:true` before anything reaches the host.
     async approve({ session, confirmed, feedback }) {
       if (confirmed !== true) {

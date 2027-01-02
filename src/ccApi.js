@@ -36,7 +36,7 @@ export function createCcApi({ baseUrl, fetchImpl = fetch, timeoutMs = 5000 }) {
     },
     async createConductor() {
       await this.ensureConduct();
-      return call('POST', '/api/instances', { project: '.conduct', role: 'conductor', mode: 'bypassPermissions' });
+      return call('POST', '/api/instances', { project: '.conduct', role: 'conductor', mode: 'act' });
     },
     // A trailing page, or the one before `before` / after `after` (a _seq).
     getEvents(id, { limit = 500, before, after } = {}) {
