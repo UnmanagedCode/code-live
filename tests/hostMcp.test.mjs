@@ -21,7 +21,7 @@ async function withHost(t, events) {
 
 test('sends one bare tools/call to /mcp with an incrementing id and no initialize', async (t) => {
   const { host, mcp } = await withHost(t);
-  host.setMcp('approve_plan', () => mcpOk({ sessionId: 's-a', mode: 'bypassPermissions', sentText: 'go' }));
+  host.setMcp('approve_plan', () => mcpOk({ sessionId: 's-a', mode: 'act', sentText: 'go' }));
   host.setMcp('reject_plan', () => mcpOk({ sessionId: 's-a', mode: 'plan', sentText: 'redo' }));
   await mcp.approvePlan('s-a', 'ship it');
   await mcp.rejectPlan('s-a');
@@ -46,7 +46,7 @@ test('a soft refusal throws its code with the reason and the remaining fields', 
 
 test('an isError result is HOST_MCP_ERROR carrying the host prose', async (t) => {
   const { host, mcp } = await withHost(t);
-  host.setMcp('approve_plan', () => mcpThrown('failed to switch session s-a to bypassPermissions: boom', { code: 'X' }));
+  host.setMcp('approve_plan', () => mcpThrown('failed to switch session s-a to act: boom', { code: 'X' }));
   await assert.rejects(mcp.approvePlan('s-a'), (e) => e.code === 'HOST_MCP_ERROR' && /failed to switch session s-a.*boom/.test(e.message));
   // An unknown tool is the same shape.
   const unknown = createHostMcp({ baseUrl: host.url });
